@@ -125,9 +125,9 @@ export const CombosView: React.FC<CombosViewProps> = ({
         </div>
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-          {filteredCombos.map(combo => (
+          {filteredCombos.map((combo, cIdx) => (
             <div
-              key={combo.id}
+              key={`${combo.id}-${cIdx}`}
               className="bg-slate-900 border border-slate-800 rounded-2xl p-5 hover:border-slate-700 transition space-y-4"
             >
               <div className="flex items-start justify-between gap-3">
@@ -175,7 +175,7 @@ export const CombosView: React.FC<CombosViewProps> = ({
                 <span className="font-semibold block mb-1">Ítems incluidos ({combo.items?.length || 0}):</span>
                 <ul className="space-y-0.5 max-h-24 overflow-y-auto">
                   {(combo.items || []).map((it, idx) => (
-                    <li key={idx} className="flex justify-between text-slate-500">
+                    <li key={`${it.id || it.name || 'it'}-${idx}`} className="flex justify-between text-slate-500">
                       <span>• {it.name}</span>
                       <span>{it.quantity} {it.unit}</span>
                     </li>

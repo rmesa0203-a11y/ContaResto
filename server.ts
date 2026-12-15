@@ -3,7 +3,7 @@ import path from "path";
 import net from "net";
 import fs from "fs";
 import { exec, execSync } from "child_process";
-import { GoogleGenAI } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
 import { packageAndSignApk } from "./server/apkSigner";
@@ -13,7 +13,7 @@ dotenv.config();
 const app = express();
 const PORT = 3000;
 
-app.use(express.json({ limit: "15mb" }));
+app.use(express.json({ limit: "25mb" }));
 
 // In-memory sync events and cluster registry
 interface ServerTerminal {
@@ -45,9 +45,10 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-// Health check
+// Health check (CORS enabled so standalone Android APK can verify backend connectivity)
 app.get("/api/health", (_req, res) => {
-  res.json({ status: "ok", timestamp: new Date().toISOString() });
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.json({ status: "ok", aiAdvisor: true, timestamp: new Date().toISOString() });
 });
 
 // ----------------------------------------------------
@@ -227,64 +228,741 @@ app.post("/api/print/network-escpos", async (req, res) => {
   }
 });
 
+// CORS preflight support for AI endpoint (allows native Android APK WebView access)
+app.options("/api/ai/financial-advisor", (_req, res) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  res.sendStatus(204);
+});
+
+const GEMINI_ADVISOR_MODEL = "gemini-4-hydrogen";
+
+function parseGeminiError(error: any): { status: number; message: string; retryable: boolean } {
+  const raw = String(error?.message || error || "");
+  const code = Number(error?.status || error?.code || 0);
+  const upper = raw.toUpperCase();
+
+  if (code === 403 || upper.includes("PERMISSION_DENIED") || upper.includes("API_KEY_INVALID") || upper.includes("API KEY NOT VALID")) {
+    return {
+      status: 403,
+      message: "La clave API de Gemini no es válida o no tiene permisos suficientes. Revisa la configuración en el panel Settings > Secrets.",
+      retryable: false,
+    };
+  }
+  if (code === 429 || upper.includes("RESOURCE_EXHAUSTED") || upper.includes("QUOTA")) {
+    return {
+      status: 429,
+      message: "Límite de cuota de Gemini alcanzado temporalmente. Intenta de nuevo en unos segundos o revisa tu plan en Settings > Secrets.",
+      retryable: true,
+    };
+  }
+  if (code === 404 || upper.includes("NOT_FOUND")) {
+    return {
+      status: 502,
+      message: "El modelo de IA solicitado no está disponible actualmente.",
+      retryable: false,
+    };
+  }
+  if (code === 503 || code === 500 || upper.includes("UNAVAILABLE") || upper.includes("ECONNRESET") || upper.includes("ETIMEDOUT") || upper.includes("TIMEOUT") || upper.includes("ABORT") || upper.includes("FETCH FAILED")) {
+    return {
+      status: 503,
+      message: "El servicio de IA está temporalmente saturado o tardó demasiado en responder. Intenta nuevamente en unos segundos.",
+      retryable: true,
+    };
+  }
+  return {
+    status: 502,
+    message: "Error temporal al consultar el servicio de Inteligencia Artificial. Intenta nuevamente.",
+    retryable: false,
+  };
+}
+
+const ALLOWED_BINARY_DOC_MIMES = new Set([
+  "application/pdf",
+  "image/jpeg",
+  "image/png",
+  "image/webp",
+  "image/gif",
+]);
+const MAX_DOC_ATTACHMENTS = 4;
+const MAX_SINGLE_BINARY_BYTES = 8 * 1024 * 1024; // 8 MB per binary doc
+const MAX_TOTAL_BINARY_BYTES = 12 * 1024 * 1024; // 12 MB combined
+const MAX_SINGLE_TEXT_CHARS = 30000;
+const MAX_TOTAL_TEXT_CHARS = 50000;
+
+interface SanitizedDocumentPart {
+  name: string;
+  mimeType: string;
+  kind: "binary" | "text";
+  size: number;
+  dataBase64?: string;
+  textContent?: string;
+}
+
+function sanitizeDocumentAttachments(raw: unknown): {
+  docs: SanitizedDocumentPart[];
+  error?: string;
+} {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return { docs: [] };
+  }
+  if (raw.length > MAX_DOC_ATTACHMENTS) {
+    return {
+      docs: [],
+      error: `Puedes adjuntar un máximo de ${MAX_DOC_ATTACHMENTS} documentos por consulta.`,
+    };
+  }
+
+  const docs: SanitizedDocumentPart[] = [];
+  let totalBinaryBytes = 0;
+  let totalTextChars = 0;
+
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const name = String(rec.name || "documento").trim().slice(0, 180) || "documento";
+    const mimeType = String(rec.mimeType || rec.type || "application/octet-stream").trim().toLowerCase();
+    const rawBase64 = typeof rec.dataBase64 === "string" ? rec.dataBase64.trim() : "";
+    const rawText = typeof rec.textContent === "string" ? rec.textContent : "";
+
+    if (rawBase64 && ALLOWED_BINARY_DOC_MIMES.has(mimeType)) {
+      const cleanedB64 = rawBase64.includes(",") ? rawBase64.split(",").pop() || "" : rawBase64;
+      const approxBytes = Math.floor((cleanedB64.length * 3) / 4);
+      if (approxBytes <= 0) continue;
+      if (approxBytes > MAX_SINGLE_BINARY_BYTES) {
+        return {
+          docs: [],
+          error: `El archivo "${name}" supera el límite de 8 MB permitido para análisis con IA.`,
+        };
+      }
+      totalBinaryBytes += approxBytes;
+      if (totalBinaryBytes > MAX_TOTAL_BINARY_BYTES) {
+        return {
+          docs: [],
+          error: "El tamaño total de los documentos adjuntos supera el límite de 12 MB por consulta.",
+        };
+      }
+      docs.push({
+        name,
+        mimeType,
+        kind: "binary",
+        size: Number(rec.size) || approxBytes,
+        dataBase64: cleanedB64,
+      });
+    } else if (rawText && rawText.trim().length > 0) {
+      const remaining = Math.max(0, MAX_TOTAL_TEXT_CHARS - totalTextChars);
+      if (remaining <= 0) continue;
+      const sliced = rawText.slice(0, Math.min(MAX_SINGLE_TEXT_CHARS, remaining));
+      totalTextChars += sliced.length;
+      docs.push({
+        name,
+        mimeType: mimeType || "text/plain",
+        kind: "text",
+        size: Number(rec.size) || Buffer.byteLength(sliced, "utf8"),
+        textContent: sliced,
+      });
+    } else if (rawBase64 && !ALLOWED_BINARY_DOC_MIMES.has(mimeType)) {
+      return {
+        docs: [],
+        error: `El formato de "${name}" (${mimeType}) no está soportado. Usa PDF, imágenes (JPG/PNG/WEBP), CSV, TXT, JSON, Excel (.xlsx) o Word (.docx).`,
+      };
+    }
+  }
+
+  return { docs };
+}
+
 // AI Financial Advisor Endpoint for Cafe & Restaurant
 app.post("/api/ai/financial-advisor", async (req, res) => {
-  try {
-    const { financialData, query, context } = req.body;
-    const ai = getGeminiClient();
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
 
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const {
+      question,
+      query,
+      financialContext,
+      financialData,
+      context,
+      currency,
+      currencySymbol,
+      history,
+      attachments,
+      documents,
+    } = body;
+
+    const ai = getGeminiClient();
     if (!ai) {
-      // Return smart structured fallback if API key is not configured
-      return res.json({
-        success: true,
-        source: "expert_system",
-        analysis: generateHeuristicAnalysis(financialData, query, context),
+      return res.status(503).json({
+        success: false,
+        error: "La clave API de Gemini no está configurada en el servidor. Configura GEMINI_API_KEY en el panel Settings > Secrets.",
       });
     }
 
-    const systemPrompt = `Eres un Director Financiero (CFO) y Consultor Gastronómico Senior especializado en Cafeterías de Especialidad, Bistrós y Restaurantes.
-Posees un dominio profundo de las métricas clave de la industria:
+    const { docs: sanitizedDocs, error: docValidationError } = sanitizeDocumentAttachments(
+      attachments ?? documents,
+    );
+    if (docValidationError) {
+      return res.status(400).json({
+        success: false,
+        error: docValidationError,
+      });
+    }
+
+    const hasDocuments = sanitizedDocs.length > 0;
+    const defaultQuestion = hasDocuments
+      ? "Lee y analiza detalladamente el/los documento(s) adjunto(s): extrae importes, conceptos clave, fechas, posibles inconsistencias contables o de costos y dame recomendaciones concretas para el negocio."
+      : "Analiza el estado de resultados actual, el Food Cost y sugiere 3 acciones prioritarias para aumentar el margen neto.";
+
+    const userQuestion =
+      typeof question === "string" && question.trim()
+        ? question.trim().slice(0, 3000)
+        : typeof query === "string" && query.trim()
+          ? query.trim().slice(0, 3000)
+          : defaultQuestion;
+
+    const effectiveFinancialData = financialContext ?? financialData ?? {};
+    const serializedData = JSON.stringify(effectiveFinancialData).slice(0, 10000);
+    const currencyLabel = typeof currency === "string" && currency.trim()
+      ? `${currency.trim()}${typeof currencySymbol === "string" && currencySymbol ? ` (${currencySymbol})` : ""}`
+      : "Moneda local";
+
+    const safeHistory = Array.isArray(history)
+      ? history
+          .filter((m: any) => m && typeof m.text === "string" && (m.sender === "user" || m.sender === "ai"))
+          .slice(-6)
+          .map((m: any) => `${m.sender === "user" ? "Usuario" : "Asesor IA"}: ${m.text.slice(0, 1000)}`)
+          .join("\n")
+      : "";
+
+    const systemPrompt = `Eres un Director Financiero (CFO) y Auditor Contable Gastronómico Senior especializado en Cafeterías de Especialidad, Bistrós y Restaurantes (ContaResto / BistroConta).
+Posees dominio profundo de métricas contables y operativas del sector:
 - Food Cost & Beverage Cost (CMV óptimo entre 28% y 32%)
 - Labor Cost / Costo Laboral (óptimo entre 25% y 32%)
 - Prime Cost (CMV + Labor Cost, meta estricta < 60%)
-- Menú Engineering (Matriz Boston Consulting Group aplicada a restaurantes: Estrellas, Caballos de Batalla, Enigmas, Perros)
-- Arqueo de caja, comisiones de agregadores (UberEats/Rappi/Glovo), mermas y punto de equilibrio.
+- Menú Engineering (Matriz BCG aplicada a restaurantes: Estrellas, Caballos de Batalla, Enigmas, Perros)
+- Control de inventario FIFO, arqueo de caja, mermas, punto de equilibrio y protección de margen ante variación cambiaria (USD/CUP).
+- Auditoría y lectura exhaustiva de documentos contables y operativos (facturas, recibos, tickets, reportes CSV/Excel, hojas IPV, balances PDF, listas de precios de proveedores y cartas).
 
-Analiza los datos provistos y entrega diagnósticos ejecutivos, numéricamente fundamentados, con sugerencias tácticas accionables (ajustes de gramajes, renegociación con tostadores/proveedores de leche, pricing de combos, control de mermas). Responde en español con tono profesional, empático y estructurado con viñetas claras.`;
+Reglas de respuesta:
+- Responde siempre en español claro, profesional, conciso y estructurado con encabezados, tablas Markdown (cuando haya partidas/precios) y viñetas.
+- Fundamenta cada recomendación en las cifras reales recibidas (moneda: ${currencyLabel}); si algún indicador está en cero o sin movimiento, indícalo con transparencia sin inventar datos.
+- Cuando el usuario adjunte uno o más documentos (PDF, imágenes o texto/tablas), léelos con precisión: cita explícitamente los nombres de artículos, cantidades, precios unitarios, impuestos, totales, fechas o hallazgos encontrados en los archivos, crúzalos con los KPIs del negocio cuando aplique y señala cualquier discrepancia o dato ilegible sin inventar cifras.
+- Entrega diagnósticos ejecutivos directos y acciones tácticas concretas (máximo ~550 palabras salvo que el usuario pida una extracción completa).`;
 
-    const userPrompt = `Datos financieros y operativos actuales del negocio:
-${JSON.stringify(financialData, null, 2)}
+    const textDocsBlock = sanitizedDocs
+      .filter((d) => d.kind === "text" && d.textContent)
+      .map(
+        (d, idx) =>
+          `\n--- DOCUMENTO DE TEXTO ADJUNTO #${idx + 1}: "${d.name}" (${d.mimeType}) ---\n${d.textContent}\n--- FIN DOCUMENTO "${d.name}" ---`,
+      )
+      .join("\n");
 
-Contexto de la consulta: ${context || "Auditoría Financiera y Recomendaciones de Rentabilidad"}
-Pregunta o requerimiento del usuario: ${query || "Analiza el estado de resultados actual, el Food Cost y sugiere 3 acciones prioritarias para aumentar el margen neto."}`;
+    const binaryDocsList = sanitizedDocs
+      .filter((d) => d.kind === "binary")
+      .map((d, idx) => `${idx + 1}. "${d.name}" (${d.mimeType})`)
+      .join(", ");
 
-    const response = await ai.models.generateContent({
-      model: "gemini-3.7-flash",
-      contents: userPrompt,
-      config: {
-        systemInstruction: systemPrompt,
-        temperature: 0.7,
-      },
-    });
+    const docHeaderSummary = hasDocuments
+      ? `\n\nDocumentos adjuntos en esta consulta (${sanitizedDocs.length}): ${sanitizedDocs.map((d) => d.name).join(", ")}.${binaryDocsList ? `\nArchivos visuales/PDF incluidos como adjuntos multimodales: ${binaryDocsList}.` : ""}${textDocsBlock}`
+      : "";
 
-    res.json({
+    const userPrompt = `Datos financieros y operativos actuales del negocio (Moneda: ${currencyLabel}):
+${serializedData}
+
+Contexto de la consulta: ${typeof context === "string" && context.trim() ? context.trim().slice(0, 500) : hasDocuments ? "Lectura y Auditoría de Documentos Adjuntos" : "Auditoría Financiera y Recomendaciones de Rentabilidad"}${safeHistory ? `\n\nHistorial reciente de la conversación:\n${safeHistory}` : ""}${docHeaderSummary}
+
+Pregunta o requerimiento del usuario:
+${userQuestion}`;
+
+    const contentParts: Array<Record<string, any>> = [];
+    for (const doc of sanitizedDocs) {
+      if (doc.kind === "binary" && doc.dataBase64) {
+        contentParts.push({
+          inlineData: {
+            mimeType: doc.mimeType,
+            data: doc.dataBase64,
+          },
+        });
+      }
+    }
+    contentParts.push({ text: userPrompt });
+
+    const modelCandidates = [
+      { model: GEMINI_ADVISOR_MODEL, thinkingLevel: ThinkingLevel.LOW, timeoutMs: hasDocuments ? 65000 : 45000 },
+      { model: "gemini-3.1-flash-lite", thinkingLevel: null, timeoutMs: 45000 },
+    ];
+
+    const callWithTimeout = async <T,>(fn: () => Promise<T>, ms: number): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          fn(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              const e: any = new Error(`GEMINI_TIMEOUT_${ms}MS`);
+              e.code = 504;
+              reject(e);
+            }, ms);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    let responseText = "";
+    let usedModel = GEMINI_ADVISOR_MODEL;
+    let lastError: any = null;
+
+    for (const candidate of modelCandidates) {
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const config: Record<string, any> = {
+            systemInstruction: systemPrompt,
+          };
+          if (candidate.thinkingLevel) {
+            config.thinkingConfig = { thinkingLevel: candidate.thinkingLevel };
+          }
+          const response = await callWithTimeout(
+            () =>
+              ai.models.generateContent({
+                model: candidate.model,
+                contents: { parts: contentParts },
+                config,
+              }),
+            candidate.timeoutMs,
+          );
+          responseText = (response.text || "").trim();
+          usedModel = candidate.model;
+          lastError = null;
+          break;
+        } catch (err: any) {
+          lastError = err;
+          const isTimeout = String(err?.message || "").includes("GEMINI_TIMEOUT_");
+          const parsed = parseGeminiError(err);
+          // Invalid API key / permission error -> stop immediately
+          if (parsed.status === 403) {
+            throw err;
+          }
+          // Timeout, Quota (429), or Not Found (404) -> silently fail over to next model
+          if (isTimeout || parsed.status === 429 || parsed.status === 502) {
+            break;
+          }
+          // Transient 503/500 -> brief backoff once, then fail over to next model
+          if (parsed.retryable && attempt < 2) {
+            await new Promise((resolve) => setTimeout(resolve, 900));
+            continue;
+          }
+          break;
+        }
+      }
+      if (responseText) break;
+    }
+
+    if (!responseText && lastError) {
+      throw lastError;
+    }
+
+    if (!responseText) {
+      return res.status(502).json({
+        success: false,
+        error: "El Asesor IA devolvió una respuesta vacía. Intenta reformular tu pregunta.",
+      });
+    }
+
+    return res.json({
       success: true,
       source: "gemini_ai",
-      analysis: response.text,
+      model: usedModel,
+      advice: responseText,
+      analysis: responseText,
+      analyzedDocuments: sanitizedDocs.map((d) => ({
+        name: d.name,
+        mimeType: d.mimeType,
+        kind: d.kind,
+        size: d.size,
+      })),
     });
   } catch (error: any) {
-    console.error("AI Advisor error:", error);
-    res.status(500).json({
+    console.error("[AI Advisor] Error:", error?.message || error);
+    const parsed = parseGeminiError(error);
+    return res.status(parsed.status).json({
       success: false,
-      error: error.message || "Error al procesar el análisis con IA",
-      fallback: generateHeuristicAnalysis(req.body.financialData, req.body.query, req.body.context),
+      error: parsed.message,
+    });
+  }
+});
+
+app.options("/api/ai/extract-sales-document", (_req, res) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+  res.sendStatus(204);
+});
+
+const SALES_EXTRACTION_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    isSalesDocument: {
+      type: Type.BOOLEAN,
+      description: "True si el documento contiene ventas, resumen de caja, cierre Z, reporte POS o factura de ventas.",
+    },
+    documentTitle: {
+      type: Type.STRING,
+      description: "Título o encabezado detectado del resumen de ventas.",
+    },
+    saleDate: {
+      type: Type.STRING,
+      description: "Fecha de la venta en formato YYYY-MM-DD si aparece en el documento, o cadena vacía si no aparece.",
+    },
+    saleTime: {
+      type: Type.STRING,
+      description: "Hora de la venta en formato HH:MM (24h) si aparece, o cadena vacía.",
+    },
+    branchHint: {
+      type: Type.STRING,
+      description: "Nombre de sucursal, local o punto de venta detectado en el documento, o cadena vacía.",
+    },
+    paymentMethod: {
+      type: Type.STRING,
+      description: "Método de pago predominante: exactamente uno de 'Efectivo', 'Transferencia', 'Tarjeta' o 'Mixto'.",
+    },
+    currencyCode: {
+      type: Type.STRING,
+      description: "Código de moneda detectado (ej. 'CUP', 'USD', 'EUR'). Por defecto 'CUP'.",
+    },
+    subtotal: { type: Type.NUMBER, description: "Subtotal numérico antes de impuestos/propinas." },
+    taxAmount: { type: Type.NUMBER, description: "Impuestos numéricos si existen, si no 0." },
+    tipAmount: { type: Type.NUMBER, description: "Propina o cargo por servicio numérico si existe, si no 0." },
+    discountAmount: { type: Type.NUMBER, description: "Descuento total numérico si existe, si no 0." },
+    totalAmount: { type: Type.NUMBER, description: "Importe total final de la venta." },
+    notes: {
+      type: Type.STRING,
+      description: "Resumen breve del documento (cajero, rango horario, número de cierre o desglose de pagos).",
+    },
+    items: {
+      type: Type.ARRAY,
+      description: "Líneas de productos vendidos extraídas del documento. Si el PDF solo muestra un total global sin desglose, incluir 1 línea resumen.",
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          rawName: { type: Type.STRING, description: "Nombre exacto del producto o concepto según el documento." },
+          matchedCatalogId: {
+            type: Type.STRING,
+            description: "ID exacto del producto del catálogo provisto si coincide semánticamente, o cadena vacía si no hay coincidencia clara.",
+          },
+          matchedCatalogKind: {
+            type: Type.STRING,
+            description: "Exactamente uno de 'recipe', 'inventory', 'presentation' o 'unmatched'.",
+          },
+          quantity: { type: Type.NUMBER, description: "Cantidad vendida (número positivo)." },
+          unitPrice: { type: Type.NUMBER, description: "Precio unitario numérico." },
+          lineTotal: { type: Type.NUMBER, description: "Importe total de la línea (cantidad * precio unitario)." },
+          category: { type: Type.STRING, description: "Categoría sugerida (ej. 'Bebidas & Café', 'Comida & Brunch', 'Postres & Dulces')." },
+        },
+        required: ["rawName", "matchedCatalogId", "matchedCatalogKind", "quantity", "unitPrice", "lineTotal", "category"],
+      },
+    },
+    warnings: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+      description: "Advertencias sobre cifras ilegibles, diferencias de suma o productos sin coincidencia en catálogo.",
+    },
+  },
+  required: [
+    "isSalesDocument",
+    "documentTitle",
+    "saleDate",
+    "saleTime",
+    "branchHint",
+    "paymentMethod",
+    "currencyCode",
+    "subtotal",
+    "taxAmount",
+    "tipAmount",
+    "discountAmount",
+    "totalAmount",
+    "notes",
+    "items",
+    "warnings",
+  ],
+};
+
+// AI Structured Sales Summary PDF/Document Extraction for POS Processing
+app.post("/api/ai/extract-sales-document", async (req, res) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization");
+
+  try {
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const rawAttachments = Array.isArray(body.attachments)
+      ? body.attachments
+      : body.attachment
+        ? [body.attachment]
+        : Array.isArray(body.documents)
+          ? body.documents
+          : [];
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        success: false,
+        error: "La clave API de Gemini no está configurada en el servidor.",
+      });
+    }
+
+    const { docs: sanitizedDocs, error: docError } = sanitizeDocumentAttachments(rawAttachments);
+    if (docError) {
+      return res.status(400).json({ success: false, error: docError });
+    }
+    if (sanitizedDocs.length === 0) {
+      return res.status(400).json({
+        success: false,
+        error: "Adjunta al menos un documento (PDF, imagen, CSV, Excel o TXT) de resumen de ventas para extraer.",
+      });
+    }
+
+    const catalogList = Array.isArray(body.catalog)
+      ? body.catalog.slice(0, 320).map((c: any) => ({
+          id: String(c?.id || ""),
+          name: String(c?.name || "").slice(0, 80),
+          kind: String(c?.kind || "inventory"),
+          price: Number(c?.price || 0),
+          category: String(c?.category || "").slice(0, 40),
+        }))
+      : [];
+
+    const branchesList = Array.isArray(body.branches)
+      ? body.branches.slice(0, 30).map((b: any) => String(b?.name || b || "").slice(0, 60))
+      : [];
+
+    const currencyCode = typeof body.currency === "string" && body.currency.trim() ? body.currency.trim() : "CUP";
+
+    const textDocsBlock = sanitizedDocs
+      .filter((d) => d.kind === "text" && d.textContent)
+      .map(
+        (d, idx) =>
+          `\n--- DOCUMENTO #${idx + 1}: "${d.name}" (${d.mimeType}) ---\n${d.textContent}\n--- FIN DOCUMENTO ---`,
+      )
+      .join("\n");
+
+    const systemInstruction = `Eres un motor de extracción contable y POS de alta precisión para ContaResto / BistroConta.
+Tu tarea es leer el documento de resumen de ventas adjunto (PDF, imagen, Excel, CSV o texto) y devolver exclusivamente un JSON estructurado listo para registrarse como una venta de Punto de Venta (POS).
+
+Reglas estrictas:
+1. Extrae TODAS las líneas de productos/platos vendidos con sus cantidades exactas, precios unitarios e importes totales.
+2. Si una línea solo muestra cantidad y total de línea, calcula unitPrice = lineTotal / quantity. Si solo muestra precio unitario y cantidad, calcula lineTotal = quantity * unitPrice.
+3. Si el documento es un cierre Z o resumen global sin desglose de artículos individuales, crea 1 sola línea con rawName describiendo el cierre (ej. "Resumen de Ventas Diario"), quantity: 1, unitPrice: totalAmount, lineTotal: totalAmount.
+4. Empareja cada producto extraído contra el CATÁLOGO PROVISTO por nombre (ignorando tildes, mayúsculas, plurales o abreviaturas menores). Solo asigna matchedCatalogId y matchedCatalogKind cuando haya una coincidencia real y confiable; si no existe en catálogo, deja matchedCatalogId: "" y matchedCatalogKind: "unmatched".
+5. Normaliza paymentMethod a exactamente uno de: "Efectivo", "Transferencia", "Tarjeta" o "Mixto". Si hay combinación de efectivo y transferencia/tarjeta, usa "Mixto" y detalla los montos en notes.
+6. Normaliza saleDate a YYYY-MM-DD si aparece en el documento (si no aparece, ""). Nunca inventes cifras que no estén en el documento; reporta cualquier duda en warnings.`;
+
+    const promptText = `Sucursales registradas en la app: ${branchesList.length ? branchesList.join(", ") : "Sede Principal"}
+Moneda base de la app: ${currencyCode}
+
+Catálogo disponible para emparejamiento (${catalogList.length} productos):
+${JSON.stringify(catalogList)}${textDocsBlock}
+
+Analiza el documento adjunto y extrae la estructura completa de la venta POS en JSON.`;
+
+    const contentParts: Array<Record<string, any>> = [];
+    for (const doc of sanitizedDocs) {
+      if (doc.kind === "binary" && doc.dataBase64) {
+        contentParts.push({
+          inlineData: { mimeType: doc.mimeType, data: doc.dataBase64 },
+        });
+      }
+    }
+    contentParts.push({ text: promptText });
+
+    const modelCandidates = [
+      { model: GEMINI_ADVISOR_MODEL, thinkingLevel: ThinkingLevel.LOW, timeoutMs: 65000 },
+      { model: "gemini-3.1-flash-lite", thinkingLevel: null, timeoutMs: 45000 },
+    ];
+
+    const callWithTimeout = async <T,>(fn: () => Promise<T>, ms: number): Promise<T> => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([
+          fn(),
+          new Promise<never>((_, reject) => {
+            timer = setTimeout(() => {
+              const e: any = new Error(`GEMINI_TIMEOUT_${ms}MS`);
+              e.code = 504;
+              reject(e);
+            }, ms);
+          }),
+        ]);
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    };
+
+    let rawJsonText = "";
+    let usedModel = GEMINI_ADVISOR_MODEL;
+    let lastError: any = null;
+
+    for (const candidate of modelCandidates) {
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        try {
+          const config: Record<string, any> = {
+            systemInstruction,
+            responseMimeType: "application/json",
+            responseSchema: SALES_EXTRACTION_SCHEMA,
+          };
+          if (candidate.thinkingLevel) {
+            config.thinkingConfig = { thinkingLevel: candidate.thinkingLevel };
+          }
+          const response = await callWithTimeout(
+            () =>
+              ai.models.generateContent({
+                model: candidate.model,
+                contents: { parts: contentParts },
+                config,
+              }),
+            candidate.timeoutMs,
+          );
+          rawJsonText = (response.text || "").trim();
+          usedModel = candidate.model;
+          lastError = null;
+          break;
+        } catch (err: any) {
+          lastError = err;
+          const isTimeout = String(err?.message || "").includes("GEMINI_TIMEOUT_");
+          const parsed = parseGeminiError(err);
+          if (parsed.status === 403) throw err;
+          if (isTimeout || parsed.status === 429 || parsed.status === 502) break;
+          if (parsed.retryable && attempt < 2) {
+            await new Promise((r) => setTimeout(r, 900));
+            continue;
+          }
+          break;
+        }
+      }
+      if (rawJsonText) break;
+    }
+
+    if (!rawJsonText && lastError) throw lastError;
+    if (!rawJsonText) {
+      return res.status(502).json({
+        success: false,
+        error: "No se pudo extraer información estructurada de ventas del documento.",
+      });
+    }
+
+    let extracted: any;
+    try {
+      const cleaned = rawJsonText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+      extracted = JSON.parse(cleaned);
+    } catch {
+      return res.status(502).json({
+        success: false,
+        error: "La IA devolvió un formato inesperado al leer el resumen de ventas. Intenta nuevamente.",
+      });
+    }
+
+    const allowedPayments = new Set(["Efectivo", "Transferencia", "Tarjeta", "Mixto"]);
+    const normPayment = allowedPayments.has(extracted?.paymentMethod) ? extracted.paymentMethod : "Efectivo";
+    const normItems = Array.isArray(extracted?.items)
+      ? extracted.items
+          .map((it: any) => {
+            const qty = Math.max(0.01, Number(it?.quantity) || 1);
+            const rawUnit = Number(it?.unitPrice) || 0;
+            const rawLine = Number(it?.lineTotal) || 0;
+            const unitPrice = rawUnit > 0 ? rawUnit : rawLine > 0 ? +(rawLine / qty).toFixed(2) : 0;
+            const lineTotal = rawLine > 0 ? rawLine : +(unitPrice * qty).toFixed(2);
+            return {
+              rawName: String(it?.rawName || "Artículo de Venta").trim().slice(0, 140),
+              matchedCatalogId: String(it?.matchedCatalogId || "").trim(),
+              matchedCatalogKind: ["recipe", "inventory", "presentation", "unmatched"].includes(it?.matchedCatalogKind)
+                ? it.matchedCatalogKind
+                : "unmatched",
+              quantity: +qty.toFixed(3),
+              unitPrice: +unitPrice.toFixed(2),
+              lineTotal: +lineTotal.toFixed(2),
+              category: String(it?.category || "Ventas POS").trim().slice(0, 60),
+            };
+          })
+          .filter((it: any) => it.quantity > 0)
+      : [];
+
+    const itemsSum = +normItems.reduce((acc: number, it: any) => acc + (Number(it.lineTotal) || 0), 0).toFixed(2);
+    const subtotal = Number(extracted?.subtotal) > 0 ? +Number(extracted.subtotal).toFixed(2) : itemsSum;
+    const taxAmount = Math.max(0, +(Number(extracted?.taxAmount) || 0).toFixed(2));
+    const tipAmount = Math.max(0, +(Number(extracted?.tipAmount) || 0).toFixed(2));
+    const discountAmount = Math.max(0, +(Number(extracted?.discountAmount) || 0).toFixed(2));
+    const computedTotal = +(subtotal + taxAmount + tipAmount - discountAmount).toFixed(2);
+    const totalAmount = Number(extracted?.totalAmount) > 0 ? +Number(extracted.totalAmount).toFixed(2) : computedTotal;
+
+    return res.json({
+      success: true,
+      model: usedModel,
+      sourceDocuments: sanitizedDocs.map((d) => ({ name: d.name, mimeType: d.mimeType, size: d.size })),
+      extracted: {
+        isSalesDocument: Boolean(extracted?.isSalesDocument ?? true),
+        documentTitle: String(extracted?.documentTitle || sanitizedDocs[0]?.name || "Resumen de Ventas").trim(),
+        saleDate: /^\d{4}-\d{2}-\d{2}$/.test(String(extracted?.saleDate || "")) ? String(extracted.saleDate) : "",
+        saleTime: /^\d{2}:\d{2}$/.test(String(extracted?.saleTime || "")) ? String(extracted.saleTime) : "",
+        branchHint: String(extracted?.branchHint || "").trim(),
+        paymentMethod: normPayment,
+        currencyCode: String(extracted?.currencyCode || currencyCode).trim() || currencyCode,
+        subtotal,
+        taxAmount,
+        tipAmount,
+        discountAmount,
+        totalAmount,
+        notes: String(extracted?.notes || "").trim(),
+        items: normItems,
+        warnings: Array.isArray(extracted?.warnings) ? extracted.warnings.map((w: any) => String(w)) : [],
+      },
+    });
+  } catch (error: any) {
+    console.error("[AI Sales Extract] Error:", error?.message || error);
+    const parsed = parseGeminiError(error);
+    return res.status(parsed.status).json({
+      success: false,
+      error: parsed.message,
     });
   }
 });
 
 // ----------------------------------------------------
-// ANDROID APK COMPILER & DOWNLOAD ENDPOINTS
+// DATABASE BACKUP EXPORT & IMPORT (APK & WEB RELIABILITY)
 // ----------------------------------------------------
+app.post("/api/backup/download", (req, res) => {
+  try {
+    const backupData = req.body.data || req.body;
+    const filename = req.body.filename || `contaresto_db_backup_${new Date().toISOString().split("T")[0]}.json`;
+    const jsonStr = typeof backupData === "string" ? backupData : JSON.stringify(backupData, null, 2);
+
+    res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+    res.setHeader("Content-Type", "application/json; charset=utf-8");
+    res.setHeader("Content-Length", Buffer.byteLength(jsonStr, "utf-8").toString());
+    res.send(jsonStr);
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || "Error al generar descarga de respaldo" });
+  }
+});
+
+app.post("/api/backup/upload", (req, res) => {
+  try {
+    const payload = req.body;
+    if (!payload) {
+      return res.status(400).json({ success: false, error: "Datos de respaldo no recibidos" });
+    }
+    res.json({
+      success: true,
+      data: payload.data || payload,
+      message: "Copia de seguridad recibida y procesada correctamente",
+    });
+  } catch (err: any) {
+    res.status(500).json({ success: false, error: err?.message || "Error al procesar respaldo" });
+  }
+});
+
 
 // 1. Direct download of the compiled APK
 app.get("/api/export/android-apk", async (_req, res) => {
@@ -329,7 +1007,21 @@ const handleApkBuild = async (req: express.Request, res: express.Response) => {
   try {
     if (fs.existsSync(buildScript)) {
       console.log('[Build Server] Empaquetando nuevo APK con buildApk.py...');
-      execSync('python3 server/buildApk.py', { stdio: 'inherit' });
+      const rawAppUrl = typeof req.body?.appUrl === "string" ? req.body.appUrl.trim() : "";
+      const safeAppUrl =
+        /^https?:\/\/[^\s"'<>]+$/i.test(rawAppUrl) &&
+        !rawAppUrl.includes("ais-dev-") &&
+        !rawAppUrl.includes("://localhost") &&
+        !rawAppUrl.includes("://127.0.0.1")
+          ? rawAppUrl.replace(/\/+$/, "")
+          : (process.env.APP_URL || "").trim().replace(/\/+$/, "");
+      execSync('python3 server/buildApk.py', {
+        stdio: 'inherit',
+        env: {
+          ...process.env,
+          ...(safeAppUrl ? { BISTRO_API_BASE_URL: safeAppUrl } : {}),
+        },
+      });
     }
   } catch (err: any) {
     console.warn("[compile-apk] Packaging notice:", err?.message || err);
@@ -357,32 +1049,21 @@ app.post("/api/export/compile-apk", handleApkBuild);
 app.post("/api/build-apk", handleApkBuild);
 app.post("/api/compile-apk", handleApkBuild);
 
-// Heuristic expert fallback in case of no key or offline
-function generateHeuristicAnalysis(data: any, query?: string, context?: string): string {
-  const foodCostRatio = data?.foodCostRatio || 31.5;
-  const primeCostRatio = data?.primeCostRatio || 58.2;
-  const netMargin = data?.netMargin || 14.8;
-  const totalSales = data?.totalSales || 24500;
-
-  return `### 📊 Diagnóstico Financiero Experto para Cafetería & Restaurante
-
-1. **Evaluación de Food & Beverage Cost (${foodCostRatio.toFixed(1)}%)**:
-   - ${foodCostRatio <= 30 ? "✅ **Excelente control de CMV:** Se encuentra dentro del rango benchmark óptimo (28% - 30%)." : foodCostRatio <= 35 ? "⚠️ **Atención en CMV:** Ligeramente superior al target ideal (30%). Revisa las mermas de leche en barra y calibración de espresso." : "🚨 **CMV Crítico:** Por encima del 35%. Es urgente auditar porciones en cocina y renegociar precios de compra."}
-
-2. **Prime Cost (${primeCostRatio.toFixed(1)}%)**:
-   - ${primeCostRatio <= 60 ? "🎯 **Salud Operativa Fuerte:** El Prime Cost está por debajo del 60%, garantizando viabilidad y colchón de amortización." : "⚠️ **Alerta en Prime Cost:** Supera el umbral del 60%. Ajusta la programación horaria de turnos en valles de baja afluencia."}
-
-3. **Plan de Acción Táctico Inmediato**:
-   - **Optimización de Barra de Café:** Implementa pesaje estricto de dosis de café (ej. 18.0g in / 36g out) y uso de jarras de leche calibradas para reducir hasta un 8% de merma láctea.
-   - **Menú Engineering:** Promociona los productos "Estrella" (alto margen y alta rotación) e incrementa ligeramente el PVP de los "Caballos de Batalla" sin afectar la demanda.
-   - **Control de Delivery:** Calcula el precio con sobreprecio del 18-22% en plataformas para compensar las comisiones del 25-30%.`;
-}
+// Guard against unexpected process crashes during dev/pre-warming
+process.on("unhandledRejection", (reason) => {
+  console.error("[Server] Unhandled promise rejection:", reason);
+});
+process.on("uncaughtException", (err) => {
+  console.error("[Server] Uncaught exception:", err);
+});
 
 // Start Server with Vite
 async function startServer() {
   if (process.env.NODE_ENV !== "production") {
+    app.use("/assets", express.static(path.join(process.cwd(), "assets")));
+    app.use(express.static(path.join(process.cwd(), "public")));
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: { middlewareMode: true, hmr: false, ws: false, preTransformRequests: false },
       appType: "spa",
     });
     app.use(vite.middlewares);
@@ -394,9 +1075,15 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, "0.0.0.0", () => {
+  const server = app.listen(PORT, "0.0.0.0", () => {
     console.log(`Server running on port ${PORT}`);
+  });
+  server.on("error", (err) => {
+    console.error("[Server] HTTP listen error:", err);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error("[Server] Failed to start:", err);
+  process.exit(1);
+});

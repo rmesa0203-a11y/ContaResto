@@ -50,25 +50,42 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({
   const loadMembers = async () => {
     setLoading(true);
     const client = getClient();
-    if (!client || !companyId) {
+    if (!client) {
       setLoading(false);
       return;
     }
 
     try {
+      // 1. Consultar perfiles directamente de Supabase profiles ordenado por created_at desc
       const { data, error } = await client
-        .from('company_members')
+        .from('profiles')
         .select('*')
-        .eq('company_id', companyId)
         .order('created_at', { ascending: false });
 
       if (error) {
-        console.error('[AdminUsersView] Error loading members:', error);
-      } else {
-        setMembers(data || []);
+        console.error('[AdminUsersView] Error al cargar perfiles:', error.message);
       }
-    } catch (e) {
-      console.error('[AdminUsersView] Exception loading members:', e);
+
+      if (data) {
+        // Filtrar estrictamente por company_id activo ('biz-main')
+        const companyUsers = data.filter((u: any) => !u.company_id || u.company_id === 'biz-main' || u.company_id === companyId);
+
+        const memberList: CompanyMember[] = companyUsers.map((u: any) => ({
+          id: u.id,
+          company_id: u.company_id || 'biz-main',
+          user_id: u.id,
+          email: u.email,
+          full_name: u.full_name || u.name || u.email,
+          role: u.role || 'pending',
+          status: u.role === 'pending' ? 'pending' : (u.status || 'active'),
+          branch_id: u.branch_id || null,
+          created_at: u.created_at || new Date().toISOString(),
+        }));
+
+        setMembers(memberList);
+      }
+    } catch (e: any) {
+      console.error('[AdminUsersView] Error al sincronizar usuarios:', e.message);
     } finally {
       setLoading(false);
     }
@@ -86,16 +103,38 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({
     const client = getClient();
 
     try {
-      const { error } = await client
-        .from('company_members')
+      const autoTitle = roleToAssign === 'admin' ? 'Administrador' : roleToAssign === 'cocina' ? 'Cocinero / KDS' : 'Cajero POS & Dependiente';
+      // 1. Actualizar tabla public.profiles en Supabase estrictamente con company_id 'biz-main'
+      const { error: profErr } = await client
+        .from('profiles')
         .update({
-          status: 'active',
           role: roleToAssign,
-          branch_id: branchToAssign
+          job_title: autoTitle,
+          status: 'active',
+          branch_id: branchToAssign,
+          company_id: 'biz-main',
+          updated_at: new Date().toISOString(),
         })
         .eq('id', member.id);
 
-      if (error) throw error;
+      if (profErr) {
+        throw new Error('Error al autorizar perfil: ' + profErr.message);
+      }
+
+      // 2. Sincronizar company_members si existe
+      try {
+        await client
+          .from('company_members')
+          .upsert({
+            company_id: 'biz-main',
+            user_id: member.id,
+            status: 'active',
+            role: roleToAssign,
+            branch_id: branchToAssign,
+          });
+      } catch (cmErr) {
+        console.warn('[AdminUsersView] Notice updating company_members:', cmErr);
+      }
 
       onLogAudit?.(
         'user_approved',
@@ -115,7 +154,7 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({
   };
 
   const handleReject = async (member: CompanyMember) => {
-    if (!window.confirm(`¿Seguro que deseas rechazar la solicitud de acceso para ${member.email}?`)) {
+    if (!window.confirm(`¿Seguro que deseas rechazar o eliminar la solicitud de acceso para ${member.email}?`)) {
       return;
     }
 
@@ -123,12 +162,32 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({
     const client = getClient();
 
     try {
-      const { error } = await client
-        .from('company_members')
-        .update({ status: 'rejected' })
-        .eq('id', member.id);
+      let deleteSuccess = false;
+      try {
+        const { error: rpcErr } = await client.rpc('delete_user_by_admin', { user_id: member.id });
+        if (!rpcErr) deleteSuccess = true;
+      } catch {}
 
-      if (error) throw error;
+      if (!deleteSuccess) {
+        const { error: delErr } = await client
+          .from('profiles')
+          .delete()
+          .eq('id', member.id);
+
+        if (delErr) {
+          await client
+            .from('profiles')
+            .update({
+              status: 'rejected',
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', member.id);
+        }
+      }
+
+      try {
+        await client.from('company_members').delete().eq('user_id', member.id);
+      } catch {}
 
       onLogAudit?.(
         'user_rejected',
@@ -148,9 +207,9 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({
   };
 
   const pendingRequests = members.filter(
-    m => m.status === 'pending' || m.status === 'pending_approval'
+    m => m.role === 'pending'
   );
-  const activeMembers = members.filter(m => m.status === 'active');
+  const activeMembers = members.filter(m => m.role !== 'pending');
 
   return (
     <div className="space-y-6 animate-fadeIn pb-12 select-none">
@@ -199,9 +258,9 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({
           </div>
         ) : (
           <div className="space-y-3">
-            {pendingRequests.map(req => (
+            {pendingRequests.map((req, reqIdx) => (
               <div
-                key={req.id}
+                key={`${req.id}-${req.email}-${reqIdx}`}
                 className="p-4 bg-slate-950/70 border border-slate-800 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-4"
               >
                 <div>
@@ -241,8 +300,8 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({
                     }
                     className="px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-emerald-500"
                   >
-                    {branches.map(b => (
-                      <option key={b.id} value={b.id}>
+                    {branches.map((b, bIdx) => (
+                      <option key={`${b.id}-${bIdx}`} value={b.id}>
                         {b.name}
                       </option>
                     ))}
@@ -287,12 +346,12 @@ export const AdminUsersView: React.FC<AdminUsersViewProps> = ({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-          {activeMembers.map(m => {
+          {activeMembers.map((m, mIdx) => {
             const branchName =
               branches.find(b => b.id === m.branch_id)?.name || 'Sucursal Principal';
             return (
               <div
-                key={m.id}
+                key={`${m.id}-${m.email}-${mIdx}`}
                 className="p-3.5 bg-slate-950/60 border border-slate-800 rounded-xl flex items-center justify-between"
               >
                 <div>

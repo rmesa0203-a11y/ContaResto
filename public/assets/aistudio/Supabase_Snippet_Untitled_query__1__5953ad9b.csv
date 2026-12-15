@@ -1,0 +1,6 @@
+id,email,name,role,branch_id,status
+0054a163-ac13-44b8-b2b8-d180e2e7f735,r.mesa0203@gmail.com,Ramon Mesa,admin,branch-main,active
+1309643c-01d2-4ffe-8b8d-1085dc6058b6,leidis@gmail.com,Ana Leidis,clerk,branch-main,active
+c44ca0c2-2c7f-49fc-87da-dfbd14a8f326,mayelin@gmail.com,Mayelin (Dependiente),clerk,branch-1792458194300-3i4l,active
+3342ac22-2d8f-4190-8180-489464379253,rogerall211@gmail.com,Roger Aguero,clerk,branch-1794424792159-03i6,active
+8394cf43-c395-470e-adee-bdad35206e23,yusielhp@gmail.com,Yusiel Hidalgo Peláez,clerk,branch-1794424792159-03i6,active

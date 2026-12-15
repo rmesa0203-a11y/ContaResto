@@ -93,50 +93,61 @@ export const UsersView: React.FC = () => {
     }
   }, [currentCompanyId]);
 
-  // 2. Consulta simplificada y blindada de perfiles sin joins frágiles ni filtros que descarten company_id null
+  // 2. Consulta de perfiles y solicitudes pendientes directamente desde public.profiles
   const fetchUsers = useCallback(async () => {
     try {
       setLoading(true);
       setErrorMsg(null);
 
-      // 1. Obtener los perfiles directamente desde profiles
-      const { data: profilesData, error: profError } = await supabase
+      // Consulta directa de perfiles en vivo ordenada por fecha de creación/actualización
+      const { data, error } = await supabase
         .from('profiles')
-        .select('id, email, full_name, role, status, company_id, branch_id, updated_at')
-        .order('updated_at', { ascending: false });
+        .select('*')
+        .order('created_at', { ascending: false });
 
-      if (profError) {
-        console.error('Error al consultar profiles:', profError);
-        setErrorMsg('Error al cargar perfiles: ' + profError.message);
-        return;
-      }
+      if (error) throw error;
 
-      // 2. Obtener las sucursales para mapear los nombres localmente sin fallar en joins
+      // Filtrar estrictamente por company_id activo ('biz-main')
+      const companyUsers = (data || []).filter(
+        (u: any) => !u.company_id || u.company_id === 'biz-main' || u.company_id === currentCompanyId
+      );
+
+      // Obtener las sucursales para mapear los nombres localmente sin fallar en joins
       const { data: branchesData } = await supabase
         .from('branches')
         .select('id, name');
 
       if (branchesData && branchesData.length > 0) {
-        setBranches(branchesData);
+        const uniqueBranches = Array.from(
+          new Map(branchesData.map((b, i) => [b.id || `branch-${i}`, b])).values()
+        );
+        setBranches(uniqueBranches);
       }
 
       const branchMap = new Map((branchesData || []).map((b) => [b.id, b.name]));
 
-      // 3. Formatear usuarios
-      const formattedUsers: UserProfileItem[] = (profilesData || []).map((u) => ({
-        ...u,
-        display_name: u.full_name || u.email || 'Usuario sin nombre',
+      // Formatear usuarios
+      const formattedUsers: UserProfileItem[] = companyUsers.map((u: any) => ({
+        id: u.id,
+        email: u.email,
+        full_name: u.full_name || u.name,
+        display_name: u.full_name || u.name || u.email || 'Usuario',
+        role: u.role || 'pending',
+        status: u.role === 'pending' ? 'pending' : (u.status || 'active'),
+        company_id: u.company_id || 'biz-main',
+        branch_id: u.branch_id || null,
         branch_name: branchMap.get(u.branch_id) || (u.branch_id ? u.branch_id : 'Sin sucursal asignada'),
+        updated_at: u.updated_at,
       }));
 
       setUsers(formattedUsers);
     } catch (err: any) {
-      console.error('Excepción al cargar usuarios:', err);
-      setErrorMsg(err.message || 'Error desconocido al cargar usuarios');
+      console.error('Error al cargar perfiles:', err.message);
+      setErrorMsg(err.message || 'Error al sincronizar usuarios');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [currentCompanyId]);
 
   useEffect(() => {
     fetchBranches();
@@ -145,46 +156,50 @@ export const UsersView: React.FC = () => {
 
   // 3. Guardar / Aprobar usuario persistiendo company_id ('biz-main'), sucursal y rol
   const handleApproveUser = async (userId: string, assignedRole: string, assignedBranchId: string) => {
-    if (!assignedBranchId) {
-      alert('Error: Debe asignar una sucursal obligatoriamente al empleado.');
-      return;
-    }
+    const targetBranch = assignedBranchId || branches[0]?.id || 'branch-1792458194300-3i4l';
+    const autoTitle = assignedRole === 'admin' ? 'Administrador' : assignedRole === 'cocina' ? 'Cocinero / KDS' : 'Cajero POS & Dependiente';
 
     try {
       setActionLoading((prev) => ({ ...prev, [userId]: true }));
-      const { data, error } = await supabase
+
+      // Actualizar profiles estrictamente con role, job_title, branch_id y company_id 'biz-main'
+      const { error } = await supabase
         .from('profiles')
         .update({
-          company_id: currentCompanyId,
           role: assignedRole || 'cajero',
-          branch_id: assignedBranchId,
+          job_title: autoTitle,
+          branch_id: targetBranch,
+          company_id: 'biz-main',
           status: 'active',
           updated_at: new Date().toISOString(),
         })
-        .eq('id', userId)
-        .select();
+        .eq('id', userId);
 
       if (error) {
-        alert('Error al guardar en base de datos: ' + error.message);
+        alert('Error al autorizar usuario: ' + error.message);
         return;
       }
 
+      // Sincronizar en company_members si la tabla está presente
       try {
         await supabase
           .from('company_members')
           .upsert({
-            company_id: currentCompanyId,
+            company_id: 'biz-main',
             user_id: userId,
-            role: assignedRole,
+            role: assignedRole || 'cajero',
             status: 'active',
-            branch_id: assignedBranchId,
+            branch_id: targetBranch,
           });
-      } catch {
-        // Non-blocking
+      } catch (cmErr) {
+        console.warn('[UsersView] company_members update notice:', cmErr);
       }
 
       await fetchUsers();
-      alert('Usuario aprobado y activado correctamente.');
+      alert('Usuario autorizado exitosamente');
+    } catch (err: any) {
+      console.error('Error al autorizar usuario:', err);
+      alert('Error al autorizar usuario: ' + (err.message || String(err)));
     } finally {
       setActionLoading((prev) => ({ ...prev, [userId]: false }));
     }
@@ -199,13 +214,15 @@ export const UsersView: React.FC = () => {
   ) => {
     try {
       setActionLoading((prev) => ({ ...prev, [userId]: true }));
+      const autoTitle = newRole === 'admin' ? 'Administrador' : newRole === 'cocina' ? 'Cocinero / KDS' : 'Cajero POS & Dependiente';
       const { data, error } = await supabase
         .from('profiles')
         .update({
           full_name: newFullName.trim(),
           role: newRole,
+          job_title: autoTitle,
           branch_id: newBranchId,
-          company_id: currentCompanyId,
+          company_id: 'biz-main',
           updated_at: new Date().toISOString(),
         })
         .eq('id', userId)
@@ -227,29 +244,49 @@ export const UsersView: React.FC = () => {
     }
   };
 
-  // 5. Rechazar solicitud
+  // 5. Rechazar / Eliminar solicitud
   const handleReject = async (userId: string, userEmail: string) => {
-    if (!window.confirm(`¿Seguro que deseas rechazar la solicitud de acceso para ${userEmail}?`)) {
+    if (!window.confirm(`¿Seguro que deseas rechazar o eliminar la solicitud de acceso para ${userEmail}?`)) {
       return;
     }
 
     try {
       setActionLoading((prev) => ({ ...prev, [userId]: true }));
-      const { error } = await supabase
-        .from('profiles')
-        .update({
-          status: 'rejected',
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', userId);
 
-      if (error) {
-        alert('Error al rechazar solicitud en Supabase: ' + error.message);
-        return;
+      // Intentar RPC delete_user_by_admin o eliminar directamente de profiles
+      let deleteSuccess = false;
+      try {
+        const { error: rpcErr } = await supabase.rpc('delete_user_by_admin', { user_id: userId });
+        if (!rpcErr) deleteSuccess = true;
+      } catch {
+        // Fallback to direct table delete/update
       }
 
+      if (!deleteSuccess) {
+        const { error: delErr } = await supabase
+          .from('profiles')
+          .delete()
+          .eq('id', userId);
+
+        if (delErr) {
+          // Si delete no está permitido por FK o políticas, actualizar status a rejected
+          await supabase
+            .from('profiles')
+            .update({
+              status: 'rejected',
+              updated_at: new Date().toISOString(),
+            })
+            .eq('id', userId);
+        }
+      }
+
+      // Limpiar en company_members si existe
+      try {
+        await supabase.from('company_members').delete().eq('user_id', userId);
+      } catch {}
+
       await fetchUsers();
-      alert('Solicitud rechazada.');
+      alert('Solicitud rechazada / usuario eliminado.');
     } catch (err: any) {
       alert('Error al rechazar usuario: ' + (err.message || String(err)));
     } finally {
@@ -257,8 +294,8 @@ export const UsersView: React.FC = () => {
     }
   };
 
-  const pendingRequests = users.filter((u) => u.status === 'pending_approval' || u.status === 'pending');
-  const activeMembers = users.filter((u) => u.status === 'active');
+  const pendingRequests = users.filter((u) => u.role === 'pending');
+  const activeMembers = users.filter((u) => u.role !== 'pending');
 
   return (
     <div className="space-y-6 animate-fadeIn pb-12 select-none">
@@ -349,14 +386,14 @@ export const UsersView: React.FC = () => {
             </div>
           ) : (
             <div className="space-y-3">
-              {pendingRequests.map((req) => {
+              {pendingRequests.map((req, reqIdx) => {
                 const displayName = req.display_name || req.full_name || req.email;
                 const currentRole = selectedRoles[req.id] || req.role || 'cajero';
                 const currentBranch = selectedBranches[req.id] || branches[0]?.id || '';
 
                 return (
                   <div
-                    key={req.id}
+                    key={`${req.id}-${req.email}-${reqIdx}`}
                     className="p-4 bg-slate-950/70 border border-slate-800 rounded-xl flex flex-col lg:flex-row lg:items-center justify-between gap-4 hover:border-slate-700 transition"
                   >
                     <div>
@@ -397,8 +434,8 @@ export const UsersView: React.FC = () => {
                           onChange={(e) => setSelectedBranches((prev) => ({ ...prev, [req.id]: e.target.value }))}
                           className="px-2.5 py-1.5 bg-slate-900 border border-slate-700 rounded-lg text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-emerald-500 max-w-[200px]"
                         >
-                          {branches.map((b) => (
-                            <option key={b.id} value={b.id}>
+                          {branches.map((b, bIdx) => (
+                            <option key={`${b.id}-${bIdx}`} value={b.id}>
                               {b.name}
                             </option>
                           ))}
@@ -454,14 +491,14 @@ export const UsersView: React.FC = () => {
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-              {activeMembers.map((m) => {
+              {activeMembers.map((m, mIdx) => {
                 const displayName = m.display_name || m.full_name || m.email;
                 const isEditing = editingUserId === m.id;
                 const isSelf = currentUser?.id === m.id;
 
                 return (
                   <div
-                    key={m.id}
+                    key={`${m.id}-${m.email}-${mIdx}`}
                     className="p-4 bg-slate-950/60 border border-slate-800 rounded-xl flex flex-col justify-between gap-3 hover:border-slate-700 transition"
                   >
                     <div className="flex items-start justify-between">
@@ -545,8 +582,8 @@ export const UsersView: React.FC = () => {
                               onChange={(e) => setEditBranchId(e.target.value)}
                               className="w-full px-2 py-1.5 bg-slate-950 border border-slate-700 rounded text-xs text-slate-200 focus:outline-none focus:ring-1 focus:ring-emerald-500"
                             >
-                              {branches.map((b) => (
-                                <option key={b.id} value={b.id}>
+                              {branches.map((b, bIdx) => (
+                                <option key={`${b.id}-${bIdx}`} value={b.id}>
                                   {b.name}
                                 </option>
                               ))}

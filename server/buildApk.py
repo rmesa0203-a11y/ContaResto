@@ -202,10 +202,15 @@ def sanitize_html_for_webview(html_content, build_timestamp):
     <meta name="app-version" content="2.0.{build_timestamp}">
     """
 
+    api_base_url = (os.environ.get('BISTRO_API_BASE_URL') or '').strip().rstrip('/')
+    if not re.match(r'^https?://[^\s"\'<>]+$', api_base_url):
+        api_base_url = ''
+
     webview_guard = f"""
     <!-- Android WebView Local Environment Bootstrap -->
     <script>
       window.__IS_ANDROID_APK__ = true;
+      window.__BISTRO_API_BASE_URL__ = "{api_base_url}";
       window.__BISTRO_BUILD_TIMESTAMP__ = "{build_timestamp}";
       window.__BISTRO_VERSION__ = "2.0.{build_timestamp}";
       if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {{
@@ -213,9 +218,23 @@ def sanitize_html_for_webview(html_content, build_timestamp):
           navigator.serviceWorker.register = function() {{
             return Promise.reject(new Error('ServiceWorker intentionally disabled in Android WebView APK shell.'));
           }};
+          if (navigator.serviceWorker.getRegistrations) {{
+            navigator.serviceWorker.getRegistrations().then(function(regs) {{
+              regs.forEach(function(r) {{ try {{ r.unregister(); }} catch (_) {{}} }});
+            }}).catch(function() {{}});
+          }}
         }} catch (_) {{}}
       }}
       try {{
+        var prevTs = localStorage.getItem('bistro_apk_build_ts');
+        if (prevTs !== '{build_timestamp}') {{
+          localStorage.setItem('bistro_apk_build_ts', '{build_timestamp}');
+          if (typeof caches !== 'undefined' && caches.keys) {{
+            caches.keys().then(function(keys) {{
+              keys.forEach(function(k) {{ try {{ caches.delete(k); }} catch (_) {{}} }});
+            }}).catch(function() {{}});
+          }}
+        }}
         if (!localStorage.getItem('bistro_supabase_url')) {{
           localStorage.setItem('bistro_supabase_url', 'https://yohpvligtqppphjrmxeq.supabase.co');
         }}
@@ -270,18 +289,40 @@ def inject_assets_to_unsigned_apk(unsigned_apk_path, build_timestamp):
     with zipfile.ZipFile(BASE_TEMPLATE_APK, 'r') as src_zip, \
          zipfile.ZipFile(unsigned_apk_path, 'w', compression=zipfile.ZIP_DEFLATED) as dest_zip:
 
+        # Map native Android launcher icon resources to updated borderless full-bleed PNGs
+        apk_icon_overrides = {}
+        icon_192 = os.path.join(BIN_DIR, 'apk-icons', 'ic_launcher_192.png')
+        icon_512 = os.path.join(BIN_DIR, 'apk-icons', 'ic_launcher_512.png')
+        if os.path.exists(icon_192):
+            with open(icon_192, 'rb') as f_ic:
+                ic192_bytes = f_ic.read()
+            apk_icon_overrides['res/drawable/ic_launcher.png'] = ic192_bytes
+            apk_icon_overrides['res/mipmap-hdpi-v4/ic_launcher.png'] = ic192_bytes
+            apk_icon_overrides['res/mipmap-xhdpi-v4/ic_launcher.png'] = ic192_bytes
+        if os.path.exists(icon_512):
+            with open(icon_512, 'rb') as f_ic:
+                ic512_bytes = f_ic.read()
+            apk_icon_overrides['res/mipmap-xxhdpi-v4/ic_launcher.png'] = ic512_bytes
+
         # Copy base native files (AndroidManifest.xml, classes.dex, resources.arsc, res/...)
         # Omit old signatures and old assets/www
+        replaced_icons = 0
         for item in src_zip.infolist():
             name = item.filename
             if name.startswith('META-INF/') or name.startswith('assets/www/'):
                 continue
-            data = src_zip.read(name)
+            if name in apk_icon_overrides:
+                data = apk_icon_overrides[name]
+                replaced_icons += 1
+            else:
+                data = src_zip.read(name)
             # Critical for 4-byte zipalign: keep uncompressed files stored uncompressed
             if item.compress_type == zipfile.ZIP_STORED or name.endswith('.arsc') or name.endswith('.dex') or name.endswith('.png'):
                 dest_zip.writestr(name, data, compress_type=zipfile.ZIP_STORED)
             else:
                 dest_zip.writestr(name, data, compress_type=zipfile.ZIP_DEFLATED)
+        if replaced_icons:
+            log(f"Inyectados {replaced_icons} iconos nativos Android sin bordes (ic_launcher.png) en res/.")
 
         # Write sanitized index.html with unique timestamp
         dest_zip.writestr('assets/www/index.html', sanitized_html.encode('utf-8'), compress_type=zipfile.ZIP_DEFLATED)
@@ -301,7 +342,7 @@ def inject_assets_to_unsigned_apk(unsigned_apk_path, build_timestamp):
         log(f"Inyectados {asset_count} archivos compilados en assets/www/assets/")
 
         # Write PWA icons, manifest and extra root web assets
-        for extra in ['manifest.json', 'icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png']:
+        for extra in ['manifest.json', 'icon.svg', 'favicon.png', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png']:
             extra_path = os.path.join(DIST_DIR, extra)
             if os.path.exists(extra_path):
                 with open(extra_path, 'rb') as f:

@@ -137,15 +137,18 @@ export const AuthView: React.FC<AuthViewProps> = ({ supabaseClient, onLoginSucce
 
       const cleanEmail = email.trim().toLowerCase();
 
-      // 2. Registro en Supabase Auth enviando metadatos
+      const cleanCompanyId = (company.company_code || company.id || 'biz-main').trim().toLowerCase();
+
+      // 2. Registro en Supabase Auth enviando metadatos explícitos con role: 'pending' y company_id
       const { data: authData, error: authError } = await client.auth.signUp({
         email: cleanEmail,
         password: password,
         options: {
           data: {
             full_name: fullName.trim(),
-            company_id: company.id,
-            company_code: company.company_code || company.id
+            company_id: cleanCompanyId,
+            company_code: cleanCompanyId,
+            role: 'pending'
           }
         }
       });
@@ -157,16 +160,18 @@ export const AuthView: React.FC<AuthViewProps> = ({ supabaseClient, onLoginSucce
 
       const userId = authData.user?.id;
       if (userId) {
-        // 3. Persistir inmediatamente en la tabla pública profiles
+        // 3. Persistir inmediatamente en la tabla pública profiles con company_id 'biz-main'
         const { error: profileError } = await client
           .from('profiles')
           .upsert({
             id: userId,
+            email: cleanEmail,
             full_name: fullName.trim(),
-            company_id: company.id,
+            company_id: cleanCompanyId,
+            business_name: 'BistroConta',
             role: 'pending',
+            branch_id: null,
             status: 'pending_approval',
-            business_name: company.name || 'BistroConta Pro',
             updated_at: new Date().toISOString()
           });
 
@@ -181,6 +186,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ supabaseClient, onLoginSucce
             user_id: userId,
             email: cleanEmail,
             role: 'pending',
+            branch_id: null,
             status: 'pending_approval'
           });
         } catch (mErr) {
@@ -262,7 +268,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ supabaseClient, onLoginSucce
                     required
                     value={fullName}
                     onChange={e => setFullName(e.target.value)}
-                    placeholder="Ej. Roberto Mesa"
+                    placeholder="Ej. Ramon Mesa"
                     className="w-full pl-9 pr-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-100 text-xs placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                   />
                 </div>

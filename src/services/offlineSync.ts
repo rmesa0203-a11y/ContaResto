@@ -481,9 +481,42 @@ export class OfflineSyncService {
       return { processed: 0, failed: 0 };
     }
 
-    const queue = await this.getSyncQueue();
+    let queue = await this.getSyncQueue();
     if (queue.length === 0) {
       return { processed: 0, failed: 0 };
+    }
+
+    // Detección de base de datos reiniciada:
+    // Si Supabase tiene 0 registros de ventas o se activó modo limpio, descartar transacciones huérfanas de días anteriores
+    try {
+      const isCleanMode = typeof localStorage !== 'undefined' && localStorage.getItem('bistro_clean_mode') === 'true';
+      const { count: remoteCount, error: countErr } = await supabase
+        .from('sales')
+        .select('id', { count: 'exact', head: true });
+
+      if (!countErr && (remoteCount === 0 || isCleanMode)) {
+        const todayStr = new Date().toISOString().split('T')[0];
+        const beforeCount = queue.length;
+        const validQueue = queue.filter(item => {
+          const itemDate = (item.client_created_at || '').split('T')[0];
+          return !itemDate || itemDate >= todayStr;
+        });
+
+        if (validQueue.length < beforeCount || isCleanMode) {
+          console.warn(`[OfflineSync] Base de datos reiniciada detectada (ventas remotas: ${remoteCount}, modo limpio: ${isCleanMode}). Descartando ${beforeCount - validQueue.length} transacciones huérfanas.`);
+          this.persistQueue(validQueue);
+          queue = validQueue;
+          if (isCleanMode && typeof localStorage !== 'undefined') {
+            localStorage.removeItem('bistro_clean_mode');
+          }
+          if (queue.length === 0) {
+            this.notifyStatusChange('Cola sincronizada (transacciones huérfanas descartadas)');
+            return { processed: 0, failed: 0 };
+          }
+        }
+      }
+    } catch (chkErr) {
+      console.warn('[OfflineSync] Error comprobando estado de base de datos remota:', chkErr);
     }
 
     this.isSyncing = true;
@@ -635,10 +668,27 @@ export class OfflineSyncService {
       }
 
       case 'IPV_SUBMIT': {
-        const report = item.payload;
+        const rawReport = item.payload || {};
+        const cleanPayload = {
+          id: rawReport.id,
+          tenant_id: rawReport.tenant_id || rawReport.companyId || 'biz-main',
+          branch_id: rawReport.branch_id || rawReport.branchId || 'branch-main',
+          branch_name: rawReport.branch_name || rawReport.branchName || 'Sede Principal',
+          sheet_number: rawReport.sheet_number || rawReport.sheetNumber || '',
+          date: rawReport.date || rawReport.sheetDate || new Date().toISOString().split('T')[0],
+          sheet_date: rawReport.sheet_date || rawReport.sheetDate || new Date().toISOString().split('T')[0],
+          shift: rawReport.shift || rawReport.shift_type || rawReport.shiftType || 'diurno',
+          responsible_user: rawReport.responsible_user || rawReport.responsibleUser || rawReport.responsible_name || rawReport.responsibleName || 'Admin',
+          status: rawReport.status || 'completed',
+          total_venta_turno: rawReport.total_venta_turno ?? rawReport.totalVentaTurno ?? 0,
+          total_costo_turno: rawReport.total_costo_turno ?? rawReport.totalCostoTurno ?? 0,
+          data: rawReport.data || rawReport,
+          updated_at: new Date().toISOString(),
+        };
+
         const { error } = await supabase
           .from('ipv_reports')
-          .upsert(report, { onConflict: 'id' });
+          .upsert(cleanPayload, { onConflict: 'id' });
 
         if (error) throw new Error(`Error en ipv_reports: ${error.message}`);
         return true;

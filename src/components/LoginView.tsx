@@ -30,31 +30,19 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
 
     try {
       if (isRegisterMode) {
-        // 1. Verify company exists in Supabase
-        const cleanCode = companyCode.trim();
-        const { data: compList, error: compErr } = await supabase
-          .from('companies')
-          .select('id, name, company_code')
-          .or(`company_code.ilike.${cleanCode},name.ilike.${cleanCode},id.eq.${cleanCode}`);
+        const cleanCode = (companyCode || 'biz-main').trim().toLowerCase();
+        const cleanCompanyId = cleanCode === 'biz-main' ? 'biz-main' : cleanCode;
 
-        let targetCompany = compList && compList.length > 0 ? compList[0] : null;
-        if (!targetCompany && cleanCode.toLowerCase() === 'biz-main') {
-          targetCompany = { id: 'biz-main', name: 'BistroConta Pro', company_code: 'biz-main' };
-        }
-
-        if (!targetCompany || compErr) {
-          throw new Error('La empresa o código ingresado no existe en la base de datos.');
-        }
-
-        // 2. Sign up in Supabase Auth
+        // 2. Sign up in Supabase Auth con metadata role: 'pending' y company_id
         const { data: authData, error: authError } = await supabase.auth.signUp({
           email: cleanEmail,
           password,
           options: {
             data: {
+              role: 'pending',
               full_name: fullName.trim() || cleanEmail.split('@')[0],
-              company_id: targetCompany.id,
-              company_code: targetCompany.company_code || targetCompany.id,
+              company_id: cleanCompanyId,
+              company_code: cleanCompanyId,
             },
           },
         });
@@ -63,24 +51,27 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
 
         const userId = authData.user?.id;
         if (userId) {
-          // 3. Insert/Upsert into profiles
+          // 3. Insertar/Actualizar perfil con company_id 'biz-main' sin pisarlo ni dejarlo nulo
           await supabase.from('profiles').upsert({
             id: userId,
+            email: cleanEmail,
             full_name: fullName.trim() || cleanEmail.split('@')[0],
-            company_id: targetCompany.id,
-            role: 'cajero',
+            company_id: cleanCompanyId,
+            business_name: 'BistroConta',
+            role: 'pending',
+            branch_id: null,
             status: 'pending_approval',
-            business_name: targetCompany.name || 'BistroConta Pro',
             updated_at: new Date().toISOString(),
           });
 
-          // Also insert into company_members
+          // También registrar en company_members como pending
           try {
             await supabase.from('company_members').upsert({
-              company_id: targetCompany.id,
+              company_id: cleanCompanyId,
               user_id: userId,
               email: cleanEmail,
-              role: 'cajero',
+              role: 'pending',
+              branch_id: null,
               status: 'pending_approval',
             });
           } catch {
@@ -89,7 +80,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
         }
 
         setSuccessMsg(
-          `¡Cuenta registrada con éxito! Tu solicitud fue enviada a "${targetCompany.name}". Ya puedes iniciar sesión para comprobar tu estado.`
+          `¡Cuenta registrada con éxito! Tu solicitud fue enviada a la empresa (${cleanCompanyId}). Ya puedes iniciar sesión para comprobar tu estado.`
         );
         setIsRegisterMode(false);
       } else {
@@ -148,7 +139,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onSuccess }) => {
                   required
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
-                  placeholder="Ej. Roberto Mesa"
+                  placeholder="Ej. Ramon Mesa"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-slate-950 border border-slate-800 text-slate-100 text-xs placeholder-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500"
                 />
               </div>

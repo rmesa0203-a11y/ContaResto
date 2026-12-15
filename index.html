@@ -8,7 +8,8 @@
     <meta property="og:title" content="Remix BistroConta - Contabilidad para Cafeterías y Restaurantes" />
     <meta property="og:description" content="Sistema especializado de gestión contable, control de Food Cost / CMV, escandallos de recetas, arqueo diario de caja, punto de equilibrio y estado de resultados P&L para gastronomía." />
     <link rel="manifest" href="./manifest.json" />
-    <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+    <link rel="icon" type="image/png" sizes="64x64" href="./favicon.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="./pwa-192x192.png" />
     <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
     <meta name="theme-color" content="#10B981" />
     <meta name="mobile-web-app-capable" content="yes" />
@@ -25,10 +26,16 @@
         min-height: 100dvh;
         overflow-x: hidden;
         -webkit-tap-highlight-color: transparent;
+        background-color: #F8FAFC;
+        color: #0F172A;
+      }
+      html.dark {
+        background-color: #0B1120;
+        color: #F1F5F9;
       }
       body {
-        background-color: #0f172a;
-        color: #f8fafc;
+        background-color: #F8FAFC;
+        color: #0F172A;
         margin: 0;
         padding-top: env(safe-area-inset-top);
         padding-bottom: env(safe-area-inset-bottom);
@@ -40,12 +47,123 @@
         overflow-x: hidden;
         -webkit-tap-highlight-color: transparent;
       }
+      html.dark body {
+        background-color: #0B1120;
+        color: #F1F5F9;
+      }
+      #bistro-splash {
+        background-color: #F8FAFC;
+        color: #0F172A;
+      }
+      html.dark #bistro-splash {
+        background-color: #0B1120;
+        color: #F8FAFC;
+      }
+      #bistro-splash-msg {
+        color: #475569;
+      }
+      html.dark #bistro-splash-msg {
+        color: #94A3B8;
+      }
       @keyframes bistro-spin {
         0% { transform: rotate(0deg); }
         100% { transform: rotate(360deg); }
       }
     </style>
     <script>
+      // Synchronous zero-flash theme controller (light | dark | system)
+      (function() {
+        var STORAGE_KEY = 'bistro_theme';
+        function normalizePref(val) {
+          return (val === 'light' || val === 'dark' || val === 'system') ? val : 'system';
+        }
+        function getSystemDark() {
+          try {
+            return !!(window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          } catch(e) {
+            return false;
+          }
+        }
+        function readSavedPref() {
+          try {
+            return normalizePref(localStorage.getItem(STORAGE_KEY));
+          } catch(e) {
+            return 'system';
+          }
+        }
+        function resolveTheme(pref) {
+          if (pref === 'dark') return 'dark';
+          if (pref === 'light') return 'light';
+          return getSystemDark() ? 'dark' : 'light';
+        }
+        var currentPref = readSavedPref();
+        var currentResolved = resolveTheme(currentPref);
+
+        function applyTheme(pref, persist) {
+          var nextPref = normalizePref(pref != null ? pref : readSavedPref());
+          var nextResolved = resolveTheme(nextPref);
+          currentPref = nextPref;
+          currentResolved = nextResolved;
+          var root = document.documentElement;
+          if (nextResolved === 'dark') {
+            root.classList.add('dark');
+          } else {
+            root.classList.remove('dark');
+          }
+          root.setAttribute('data-theme', nextResolved);
+          root.setAttribute('data-theme-preference', nextPref);
+          try {
+            root.style.colorScheme = nextResolved;
+          } catch(e) {}
+          try {
+            var metaTheme = document.querySelector('meta[name="theme-color"]');
+            if (metaTheme) {
+              metaTheme.setAttribute('content', nextResolved === 'dark' ? '#0B1120' : '#F8FAFC');
+            }
+          } catch(e) {}
+          if (persist !== false) {
+            try {
+              localStorage.setItem(STORAGE_KEY, nextPref);
+            } catch(e) {}
+          }
+          try {
+            window.dispatchEvent(new CustomEvent('bistro_theme_changed', {
+              detail: { preference: nextPref, resolved: nextResolved }
+            }));
+          } catch(e) {}
+          return { preference: nextPref, resolved: nextResolved };
+        }
+
+        window.__BISTRO_THEME__ = {
+          STORAGE_KEY: STORAGE_KEY,
+          getPreference: function() { return currentPref; },
+          getResolved: function() { return currentResolved; },
+          apply: applyTheme,
+          toggle: function() {
+            var next = currentResolved === 'dark' ? 'light' : 'dark';
+            return applyTheme(next, true);
+          }
+        };
+
+        applyTheme(currentPref, false);
+
+        try {
+          if (window.matchMedia) {
+            var mql = window.matchMedia('(prefers-color-scheme: dark)');
+            var onSysChange = function() {
+              if (currentPref === 'system') {
+                applyTheme('system', false);
+              }
+            };
+            if (typeof mql.addEventListener === 'function') {
+              mql.addEventListener('change', onSysChange);
+            } else if (typeof mql.addListener === 'function') {
+              mql.addListener(onSysChange);
+            }
+          }
+        } catch(e) {}
+      })();
+
       // Pre-seed Supabase credentials to ensure web apk connects directly to the Supabase database
       try {
         var supaUrl = 'https://yohpvligtqppphjrmxeq.supabase.co';
@@ -56,16 +174,312 @@
           localStorage.setItem('bistro_tenant_id', 'biz-main');
         }
       } catch(e) {}
+
+      // Sanitize sync queues to remove already-persisted or stale stuck items
+      try {
+        var rawQ = localStorage.getItem('sync_queue');
+        if (rawQ) {
+          var parsedQ = JSON.parse(rawQ);
+          if (Array.isArray(parsedQ)) {
+            var cleanQ = parsedQ.filter(function(item) {
+              if (!item) return false;
+              if (item.recordId === 'ecbdeefa-0294-4901-abd4-9472a2783339') return false;
+              if (item.retryCount && item.retryCount > 4) return false;
+              return true;
+            });
+            if (cleanQ.length !== parsedQ.length) {
+              localStorage.setItem('sync_queue', JSON.stringify(cleanQ));
+            }
+          }
+        }
+        var rawOffQ = localStorage.getItem('bistro_offline_sync_queue');
+        if (rawOffQ) {
+          var parsedOffQ = JSON.parse(rawOffQ);
+          if (Array.isArray(parsedOffQ)) {
+            var nowMs = Date.now();
+            var cleanOffQ = parsedOffQ.filter(function(item) {
+              if (!item) return false;
+              if (item.retryCount && item.retryCount >= 4) return false;
+              if (item.status === 'failed') {
+                var ts = item.timestamp ? new Date(item.timestamp).getTime() : 0;
+                if (!ts || (nowMs - ts) > 3600000) return false;
+              }
+              return true;
+            });
+            if (cleanOffQ.length !== parsedOffQ.length) {
+              localStorage.setItem('bistro_offline_sync_queue', JSON.stringify(cleanOffQ));
+            }
+          }
+        }
+      } catch(e) {}
+
+      // Early Cache-First Local Store & Inventory/FIFO Sanitizer bridge
+      try {
+        function cleanBatchArr(arr) {
+          if (!Array.isArray(arr)) return [];
+          return arr.filter(function(b) { return b && typeof b === 'object'; });
+        }
+        function cleanInvItem(it) {
+          if (!it || typeof it !== 'object') return null;
+          if (Array.isArray(it.fifoBatches)) it.fifoBatches = cleanBatchArr(it.fifoBatches);
+          if (Array.isArray(it.batches)) it.batches = cleanBatchArr(it.batches);
+          if (it.branchFifoBatches && typeof it.branchFifoBatches === 'object') {
+            var nextBfb = {};
+            Object.keys(it.branchFifoBatches).forEach(function(k) {
+              var v = it.branchFifoBatches[k];
+              if (Array.isArray(v)) nextBfb[k] = cleanBatchArr(v);
+            });
+            it.branchFifoBatches = nextBfb;
+          }
+          return it;
+        }
+        function cleanInvList(arr) {
+          if (!Array.isArray(arr)) return [];
+          var out = [];
+          for (var i = 0; i < arr.length; i++) {
+            var c = cleanInvItem(arr[i]);
+            if (c) out.push(c);
+          }
+          return out;
+        }
+        window.__BISTRO_SANITIZE_INV_ITEM__ = cleanInvItem;
+        window.__BISTRO_SANITIZE_INV_LIST__ = cleanInvList;
+
+        try {
+          for (var lsIdx = 0; lsIdx < localStorage.length; lsIdx++) {
+            var lsKey = localStorage.key(lsIdx);
+            if (!lsKey) continue;
+            if (
+              lsKey === 'bistro_inventory' ||
+              lsKey === 'cache_inventory' ||
+              lsKey === 'contaresto_catalog_items' ||
+              lsKey.indexOf('contaresto_inventory_') === 0 ||
+              lsKey.indexOf('bistro_local_catalog_') === 0 ||
+              (lsKey.indexOf('bistro_tenant_') === 0 && lsKey.slice(-10) === '_inventory')
+            ) {
+              var rawInvStr = localStorage.getItem(lsKey);
+              if (rawInvStr && (rawInvStr.indexOf('null') !== -1 || rawInvStr.indexOf('fifoBatches') !== -1 || rawInvStr.indexOf('branchFifoBatches') !== -1)) {
+                var parsedInv = JSON.parse(rawInvStr);
+                if (Array.isArray(parsedInv)) {
+                  var cleanedInv = cleanInvList(parsedInv);
+                  var cleanedStr = JSON.stringify(cleanedInv);
+                  if (cleanedStr !== rawInvStr) {
+                    localStorage.setItem(lsKey, cleanedStr);
+                  }
+                }
+              }
+            }
+          }
+        } catch(e) {}
+
+        // Purge untouched predefined demo payroll entries & respect deleted payroll tombstones
+        try {
+          var rawDelPay = localStorage.getItem('bistro_deleted_payroll_ids');
+          var delPayArr = rawDelPay ? JSON.parse(rawDelPay) : [];
+          var delPaySet = {};
+          if (Array.isArray(delPayArr)) delPayArr.forEach(function(id) { if (id) delPaySet[String(id)] = true; });
+          var demoIds = { 'emp-001': true, 'emp-002': true, 'emp-003': true, 'emp-004': true, 'emp-005': true };
+          var rawPay = localStorage.getItem('bistro_payroll');
+          if (rawPay) {
+            var parsedPay = JSON.parse(rawPay);
+            if (Array.isArray(parsedPay)) {
+              var purgedAny = false;
+              var filteredPay = parsedPay.filter(function(emp) {
+                if (!emp || typeof emp !== 'object' || !emp.id) { purgedAny = true; return false; }
+                var sid = String(emp.id);
+                if (emp.deleted === true || emp.active === false || delPaySet[sid]) { purgedAny = true; return false; }
+                var hist = Array.isArray(emp.paymentHistory) ? emp.paymentHistory : [];
+                if (demoIds[sid] && hist.length === 0 && !emp.lastPaymentDate && !(Number(emp.tipsEarnedThisMonth || 0) > 0) && !(Number(emp.commissionsEarnedThisMonth || 0) > 0) && !(Number(emp.shiftsWorkedThisMonth || 0) > 0) && !(Number(emp.deductionsOrAdvances || 0) > 0)) {
+                  delPaySet[sid] = true;
+                  purgedAny = true;
+                  return false;
+                }
+                return true;
+              });
+              if (purgedAny) {
+                localStorage.setItem('bistro_payroll', JSON.stringify(filteredPay));
+                localStorage.setItem('bistro_deleted_payroll_ids', JSON.stringify(Object.keys(delPaySet)));
+              }
+            }
+          }
+        } catch(e) {}
+
+        function resolveBranchStock(it, bId) {
+          if (!it) return 0;
+          var bs = it.branchStock;
+          if (bs && typeof bs === 'object') {
+            if (bs[bId] !== undefined) return Math.max(0, Number(bs[bId]) || 0);
+            var keys = Object.keys(bs).filter(function(k) { return k && k !== 'all' && k !== 'undefined'; });
+            if (keys.length > 0) return 0;
+          }
+          if (it.branch_id === bId) {
+            return Math.max(0, Number(it.current_stock != null ? it.current_stock : (it.stock != null ? it.stock : 0)) || 0);
+          }
+          return 0;
+        }
+        window.__BISTRO_LOCAL_STORE__ = {
+          getLocalInventory: function(branchId) {
+            branchId = branchId || localStorage.getItem('selected_branch_id') || 'branch-1792458194300-3i4l';
+            try {
+              var raw = localStorage.getItem('contaresto_inventory_' + branchId) ||
+                        localStorage.getItem('bistro_local_catalog_' + branchId);
+              if (raw) {
+                var parsed = cleanInvList(JSON.parse(raw));
+                if (parsed.length > 0) return parsed;
+              }
+              var generalRaw = localStorage.getItem('contaresto_catalog_items') ||
+                               localStorage.getItem('bistro_inventory') ||
+                               localStorage.getItem('cache_inventory');
+              if (generalRaw) {
+                var gParsed = cleanInvList(JSON.parse(generalRaw));
+                if (gParsed.length > 0) {
+                  return gParsed.map(function(item) {
+                    var st = resolveBranchStock(item, branchId);
+                    return Object.assign({}, item, {
+                      branch_id: branchId,
+                      current_stock: st,
+                      currentStock: st,
+                      stock: st
+                    });
+                  });
+                }
+              }
+            } catch(e) {}
+            return [];
+          },
+          saveLocalInventory: function(branchId, items) {
+            if (branchId === 'all') return;
+            branchId = branchId || localStorage.getItem('selected_branch_id') || 'branch-1792458194300-3i4l';
+            if (!Array.isArray(items)) return;
+            try {
+              var safeItems = cleanInvList(items);
+              var branchScoped = safeItems.map(function(it) {
+                var st = resolveBranchStock(it, branchId);
+                return Object.assign({}, it, {
+                  branch_id: branchId,
+                  current_stock: st,
+                  currentStock: st,
+                  stock: st
+                });
+              });
+              var ser = JSON.stringify(branchScoped);
+              localStorage.setItem('contaresto_inventory_' + branchId, ser);
+              localStorage.setItem('bistro_local_catalog_' + branchId, ser);
+              var stockMap = {};
+              try {
+                var prevStock = JSON.parse(localStorage.getItem('contaresto_branch_stock_' + branchId) || '{}');
+                Object.assign(stockMap, prevStock);
+              } catch(e) {}
+              safeItems.forEach(function(it) {
+                var rawId = String(it.id || it.item_id || '');
+                var cid = rawId.replace(/^(inv_|ing_|elab_|recipe_)/, '');
+                var stock = resolveBranchStock(it, branchId);
+                stockMap[rawId] = stock;
+                stockMap[cid] = stock;
+                stockMap[branchId + '_' + rawId] = stock;
+                stockMap[branchId + '_' + cid] = stock;
+              });
+              localStorage.setItem('contaresto_branch_stock_' + branchId, JSON.stringify(stockMap));
+              window.dispatchEvent(new CustomEvent('bistro_branch_stock_updated', { detail: stockMap }));
+            } catch(e) {}
+          },
+          getBranchStockMap: function(branchId) {
+            if (branchId === 'all') {
+              var allMap = {};
+              try {
+                var rawBranches = localStorage.getItem('bistro_branches') || localStorage.getItem('cache_branches');
+                var branches = rawBranches ? JSON.parse(rawBranches) : [];
+                if (Array.isArray(branches)) {
+                  branches.forEach(function(b) {
+                    if (b && b.id && b.id !== 'all') {
+                      try {
+                        var bRaw = localStorage.getItem('contaresto_branch_stock_' + b.id);
+                        if (bRaw) {
+                          var bp = JSON.parse(bRaw);
+                          if (bp && typeof bp === 'object') {
+                            Object.keys(bp).forEach(function(k) {
+                              if (k.indexOf(b.id + '_') === 0) allMap[k] = bp[k];
+                            });
+                          }
+                        }
+                      } catch(e) {}
+                    }
+                  });
+                }
+              } catch(e) {}
+              return allMap;
+            }
+            branchId = branchId || localStorage.getItem('selected_branch_id') || 'branch-1792458194300-3i4l';
+            var stockMap = {};
+            try {
+              var rawStock = localStorage.getItem('contaresto_branch_stock_' + branchId);
+              if (rawStock) {
+                var parsed = JSON.parse(rawStock);
+                if (parsed && typeof parsed === 'object') Object.assign(stockMap, parsed);
+              }
+              var rawInv = localStorage.getItem('contaresto_inventory_' + branchId);
+              if (rawInv) {
+                var items = JSON.parse(rawInv);
+                if (Array.isArray(items)) {
+                  items.forEach(function(it) {
+                    var rawId = String(it.id || it.item_id || '');
+                    var cid = rawId.replace(/^(inv_|ing_|elab_|recipe_)/, '');
+                    var stock = resolveBranchStock(it, branchId);
+                    if (stockMap[rawId] === undefined) {
+                      stockMap[rawId] = stock;
+                      stockMap[cid] = stock;
+                      stockMap[branchId + '_' + rawId] = stock;
+                      stockMap[branchId + '_' + cid] = stock;
+                    }
+                  });
+                }
+              }
+            } catch(e) {}
+            return stockMap;
+          },
+          getBranchSellingPrice: function(item, branchId) {
+            branchId = branchId || localStorage.getItem('selected_branch_id') || 'branch-1792458194300-3i4l';
+            if (!item) return 0;
+            if (item.branchPrices && item.branchPrices[branchId] !== undefined) {
+              var val = Number(item.branchPrices[branchId]);
+              if (!isNaN(val) && val > 0) return val;
+            }
+            return Number(item.sellingPriceCUP || item.selling_price_cup || item.selling_price || item.price || 0);
+          },
+          getBranchCost: function(item, branchId) {
+            branchId = branchId || localStorage.getItem('selected_branch_id') || 'branch-1792458194300-3i4l';
+            if (!item) return 0;
+            if (item.branchCosts && item.branchCosts[branchId] !== undefined) {
+              var val = Number(item.branchCosts[branchId]);
+              if (!isNaN(val) && val >= 0) return val;
+            }
+            return Number(item.cost_cup || item.costCUP || item.cost_per_unit || item.costPerUnit || 0);
+          }
+        };
+        window.__CONTA_INVENTORY_SERVICE__ = window.__BISTRO_LOCAL_STORE__;
+        window.__BISTRO_FMT_NUM__ = window.__BISTRO_FMT_NUM__ || function(v, mn, mx) {
+          var n = Number(v);
+          if (!Number.isFinite(n)) n = 0;
+          var minD = typeof mn === 'number' ? mn : 2;
+          var maxD = typeof mx === 'number' ? mx : minD;
+          return n.toLocaleString('en-US', { minimumFractionDigits: minD, maximumFractionDigits: maxD });
+        };
+        window.__BISTRO_FMT_INT__ = window.__BISTRO_FMT_INT__ || function(v) {
+          var n = Number(v);
+          if (!Number.isFinite(n)) n = 0;
+          return n.toLocaleString('en-US', { maximumFractionDigits: 0 });
+        };
+      } catch(e) {}
     </script>
     <script type="module" src="./assets/index-DCC2oYkl.js"></script>
     <link rel="stylesheet" href="./assets/index-mOFHgdPC.css">
   </head>
-  <body class="bg-slate-900 text-slate-100 select-none">
+  <body class="bg-[#F8FAFC] dark:bg-[#0B1120] text-slate-900 dark:text-slate-100 select-none transition-colors duration-200">
     <div id="root">
-      <div id="bistro-splash" style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;width:100vw;background-color:#0f172a;color:#f8fafc;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;text-align:center;padding:24px;box-sizing:border-box;">
+      <div id="bistro-splash" style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;width:100vw;font-family:system-ui,-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;text-align:center;padding:24px;box-sizing:border-box;">
         <div style="width:54px;height:54px;border:4px solid rgba(16,185,129,0.2);border-top:4px solid #10b981;border-radius:50%;animation:bistro-spin 0.9s cubic-bezier(0.4, 0, 0.2, 1) infinite;margin-bottom:20px;"></div>
         <div style="font-size:22px;font-weight:800;letter-spacing:-0.5px;color:#10b981;margin-bottom:6px;">BistroConta POS</div>
-        <div id="bistro-splash-msg" style="font-size:14px;color:#94a3b8;font-weight:500;">Cargando sistema y datos locales...</div>
+        <div id="bistro-splash-msg" style="font-size:14px;font-weight:500;">Cargando sistema y datos locales...</div>
       </div>
     </div>
   </body>
