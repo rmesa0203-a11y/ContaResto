@@ -3,7 +3,7 @@ import path from "path";
 import net from "net";
 import fs from "fs";
 import { exec, execSync } from "child_process";
-import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import { createServer as createViteServer } from "vite";
 import dotenv from "dotenv";
 import { packageAndSignApk } from "./server/apkSigner";
@@ -237,6 +237,7 @@ app.options("/api/ai/financial-advisor", (_req, res) => {
 });
 
 const GEMINI_ADVISOR_MODEL = "gemini-4-hydrogen";
+const GEMINI_FAST_FALLBACK_MODEL = "gemini-3.5-flash-lite";
 
 function parseGeminiError(error: any): { status: number; message: string; retryable: boolean } {
   const raw = String(error?.message || error || "");
@@ -450,7 +451,7 @@ Reglas de respuesta:
 - Responde siempre en español claro, profesional, conciso y estructurado con encabezados, tablas Markdown (cuando haya partidas/precios) y viñetas.
 - Fundamenta cada recomendación en las cifras reales recibidas (moneda: ${currencyLabel}); si algún indicador está en cero o sin movimiento, indícalo con transparencia sin inventar datos.
 - Cuando el usuario adjunte uno o más documentos (PDF, imágenes o texto/tablas), léelos con precisión: cita explícitamente los nombres de artículos, cantidades, precios unitarios, impuestos, totales, fechas o hallazgos encontrados en los archivos, crúzalos con los KPIs del negocio cuando aplique y señala cualquier discrepancia o dato ilegible sin inventar cifras.
-- Entrega diagnósticos ejecutivos directos y acciones tácticas concretas (máximo ~550 palabras salvo que el usuario pida una extracción completa).`;
+- Entrega diagnósticos ejecutivos directos y acciones tácticas concretas (máximo ~280 palabras, conciso y accionable, salvo que el usuario pida una extracción completa de un documento).`;
 
     const textDocsBlock = sanitizedDocs
       .filter((d) => d.kind === "text" && d.textContent)
@@ -477,22 +478,23 @@ Contexto de la consulta: ${typeof context === "string" && context.trim() ? conte
 Pregunta o requerimiento del usuario:
 ${userQuestion}`;
 
-    const contentParts: Array<Record<string, any>> = [];
+    res.setHeader("Cache-Control", "no-store");
+
+    const interactionInput: Array<Record<string, any>> = [];
     for (const doc of sanitizedDocs) {
       if (doc.kind === "binary" && doc.dataBase64) {
-        contentParts.push({
-          inlineData: {
-            mimeType: doc.mimeType,
-            data: doc.dataBase64,
-          },
+        interactionInput.push({
+          type: doc.mimeType === "application/pdf" ? "document" : "image",
+          mime_type: doc.mimeType,
+          data: doc.dataBase64,
         });
       }
     }
-    contentParts.push({ text: userPrompt });
+    interactionInput.push({ type: "text", text: userPrompt });
 
-    const modelCandidates = [
-      { model: GEMINI_ADVISOR_MODEL, thinkingLevel: ThinkingLevel.LOW, timeoutMs: hasDocuments ? 65000 : 45000 },
-      { model: "gemini-3.1-flash-lite", thinkingLevel: null, timeoutMs: 45000 },
+    const modelCandidates: Array<{ model: string; thinkingLevel: "minimal" | "low" | null; timeoutMs: number; retries: number }> = [
+      { model: GEMINI_FAST_FALLBACK_MODEL, thinkingLevel: "minimal", timeoutMs: hasDocuments ? 55000 : 45000, retries: 2 },
+      { model: GEMINI_ADVISOR_MODEL, thinkingLevel: "low", timeoutMs: 45000, retries: 1 },
     ];
 
     const callWithTimeout = async <T,>(fn: () => Promise<T>, ms: number): Promise<T> => {
@@ -518,24 +520,22 @@ ${userQuestion}`;
     let lastError: any = null;
 
     for (const candidate of modelCandidates) {
-      for (let attempt = 1; attempt <= 2; attempt++) {
+      for (let attempt = 1; attempt <= candidate.retries; attempt++) {
         try {
-          const config: Record<string, any> = {
-            systemInstruction: systemPrompt,
+          const interactionParams: Record<string, any> = {
+            model: candidate.model,
+            input: interactionInput.length === 1 ? userPrompt : interactionInput,
+            system_instruction: systemPrompt,
+            store: false,
           };
           if (candidate.thinkingLevel) {
-            config.thinkingConfig = { thinkingLevel: candidate.thinkingLevel };
+            interactionParams.generation_config = { thinking_level: candidate.thinkingLevel };
           }
-          const response = await callWithTimeout(
-            () =>
-              ai.models.generateContent({
-                model: candidate.model,
-                contents: { parts: contentParts },
-                config,
-              }),
+          const interaction = await callWithTimeout(
+            () => ai.interactions.create(interactionParams as any),
             candidate.timeoutMs,
           );
-          responseText = (response.text || "").trim();
+          responseText = (interaction.output_text || "").trim();
           usedModel = candidate.model;
           lastError = null;
           break;
@@ -547,13 +547,13 @@ ${userQuestion}`;
           if (parsed.status === 403) {
             throw err;
           }
-          // Timeout, Quota (429), or Not Found (404) -> silently fail over to next model
+          // Timeout, Quota (429), or Not Found (404) -> fail over to next model immediately
           if (isTimeout || parsed.status === 429 || parsed.status === 502) {
             break;
           }
-          // Transient 503/500 -> brief backoff once, then fail over to next model
-          if (parsed.retryable && attempt < 2) {
-            await new Promise((resolve) => setTimeout(resolve, 900));
+          // Transient 503/500 -> brief backoff once if retries remain, then fail over
+          if (parsed.retryable && attempt < candidate.retries) {
+            await new Promise((resolve) => setTimeout(resolve, 600));
             continue;
           }
           break;
@@ -604,71 +604,71 @@ app.options("/api/ai/extract-sales-document", (_req, res) => {
 });
 
 const SALES_EXTRACTION_SCHEMA = {
-  type: Type.OBJECT,
+  type: "object",
   properties: {
     isSalesDocument: {
-      type: Type.BOOLEAN,
+      type: "boolean",
       description: "True si el documento contiene ventas, resumen de caja, cierre Z, reporte POS o factura de ventas.",
     },
     documentTitle: {
-      type: Type.STRING,
+      type: "string",
       description: "Título o encabezado detectado del resumen de ventas.",
     },
     saleDate: {
-      type: Type.STRING,
+      type: "string",
       description: "Fecha de la venta en formato YYYY-MM-DD si aparece en el documento, o cadena vacía si no aparece.",
     },
     saleTime: {
-      type: Type.STRING,
+      type: "string",
       description: "Hora de la venta en formato HH:MM (24h) si aparece, o cadena vacía.",
     },
     branchHint: {
-      type: Type.STRING,
+      type: "string",
       description: "Nombre de sucursal, local o punto de venta detectado en el documento, o cadena vacía.",
     },
     paymentMethod: {
-      type: Type.STRING,
+      type: "string",
       description: "Método de pago predominante: exactamente uno de 'Efectivo', 'Transferencia', 'Tarjeta' o 'Mixto'.",
     },
     currencyCode: {
-      type: Type.STRING,
+      type: "string",
       description: "Código de moneda detectado (ej. 'CUP', 'USD', 'EUR'). Por defecto 'CUP'.",
     },
-    subtotal: { type: Type.NUMBER, description: "Subtotal numérico antes de impuestos/propinas." },
-    taxAmount: { type: Type.NUMBER, description: "Impuestos numéricos si existen, si no 0." },
-    tipAmount: { type: Type.NUMBER, description: "Propina o cargo por servicio numérico si existe, si no 0." },
-    discountAmount: { type: Type.NUMBER, description: "Descuento total numérico si existe, si no 0." },
-    totalAmount: { type: Type.NUMBER, description: "Importe total final de la venta." },
+    subtotal: { type: "number", description: "Subtotal numérico antes de impuestos/propinas." },
+    taxAmount: { type: "number", description: "Impuestos numéricos si existen, si no 0." },
+    tipAmount: { type: "number", description: "Propina o cargo por servicio numérico si existe, si no 0." },
+    discountAmount: { type: "number", description: "Descuento total numérico si existe, si no 0." },
+    totalAmount: { type: "number", description: "Importe total final de la venta." },
     notes: {
-      type: Type.STRING,
+      type: "string",
       description: "Resumen breve del documento (cajero, rango horario, número de cierre o desglose de pagos).",
     },
     items: {
-      type: Type.ARRAY,
+      type: "array",
       description: "Líneas de productos vendidos extraídas del documento. Si el PDF solo muestra un total global sin desglose, incluir 1 línea resumen.",
       items: {
-        type: Type.OBJECT,
+        type: "object",
         properties: {
-          rawName: { type: Type.STRING, description: "Nombre exacto del producto o concepto según el documento." },
+          rawName: { type: "string", description: "Nombre exacto del producto o concepto según el documento." },
           matchedCatalogId: {
-            type: Type.STRING,
+            type: "string",
             description: "ID exacto del producto del catálogo provisto si coincide semánticamente, o cadena vacía si no hay coincidencia clara.",
           },
           matchedCatalogKind: {
-            type: Type.STRING,
+            type: "string",
             description: "Exactamente uno de 'recipe', 'inventory', 'presentation' o 'unmatched'.",
           },
-          quantity: { type: Type.NUMBER, description: "Cantidad vendida (número positivo)." },
-          unitPrice: { type: Type.NUMBER, description: "Precio unitario numérico." },
-          lineTotal: { type: Type.NUMBER, description: "Importe total de la línea (cantidad * precio unitario)." },
-          category: { type: Type.STRING, description: "Categoría sugerida (ej. 'Bebidas & Café', 'Comida & Brunch', 'Postres & Dulces')." },
+          quantity: { type: "number", description: "Cantidad vendida (número positivo)." },
+          unitPrice: { type: "number", description: "Precio unitario numérico." },
+          lineTotal: { type: "number", description: "Importe total de la línea (cantidad * precio unitario)." },
+          category: { type: "string", description: "Categoría sugerida (ej. 'Bebidas & Café', 'Comida & Brunch', 'Postres & Dulces')." },
         },
         required: ["rawName", "matchedCatalogId", "matchedCatalogKind", "quantity", "unitPrice", "lineTotal", "category"],
       },
     },
     warnings: {
-      type: Type.ARRAY,
-      items: { type: Type.STRING },
+      type: "array",
+      items: { type: "string" },
       description: "Advertencias sobre cifras ilegibles, diferencias de suma o productos sin coincidencia en catálogo.",
     },
   },
@@ -768,19 +768,23 @@ ${JSON.stringify(catalogList)}${textDocsBlock}
 
 Analiza el documento adjunto y extrae la estructura completa de la venta POS en JSON.`;
 
-    const contentParts: Array<Record<string, any>> = [];
+    res.setHeader("Cache-Control", "no-store");
+
+    const interactionInput: Array<Record<string, any>> = [];
     for (const doc of sanitizedDocs) {
       if (doc.kind === "binary" && doc.dataBase64) {
-        contentParts.push({
-          inlineData: { mimeType: doc.mimeType, data: doc.dataBase64 },
+        interactionInput.push({
+          type: doc.mimeType === "application/pdf" ? "document" : "image",
+          mime_type: doc.mimeType,
+          data: doc.dataBase64,
         });
       }
     }
-    contentParts.push({ text: promptText });
+    interactionInput.push({ type: "text", text: promptText });
 
-    const modelCandidates = [
-      { model: GEMINI_ADVISOR_MODEL, thinkingLevel: ThinkingLevel.LOW, timeoutMs: 65000 },
-      { model: "gemini-3.1-flash-lite", thinkingLevel: null, timeoutMs: 45000 },
+    const modelCandidates: Array<{ model: string; thinkingLevel: "minimal" | "low" | null; timeoutMs: number; retries: number }> = [
+      { model: GEMINI_FAST_FALLBACK_MODEL, thinkingLevel: "minimal", timeoutMs: 55000, retries: 2 },
+      { model: GEMINI_ADVISOR_MODEL, thinkingLevel: "low", timeoutMs: 45000, retries: 1 },
     ];
 
     const callWithTimeout = async <T,>(fn: () => Promise<T>, ms: number): Promise<T> => {
@@ -806,26 +810,27 @@ Analiza el documento adjunto y extrae la estructura completa de la venta POS en 
     let lastError: any = null;
 
     for (const candidate of modelCandidates) {
-      for (let attempt = 1; attempt <= 2; attempt++) {
+      for (let attempt = 1; attempt <= candidate.retries; attempt++) {
         try {
-          const config: Record<string, any> = {
-            systemInstruction,
-            responseMimeType: "application/json",
-            responseSchema: SALES_EXTRACTION_SCHEMA,
+          const interactionParams: Record<string, any> = {
+            model: candidate.model,
+            input: interactionInput.length === 1 ? promptText : interactionInput,
+            system_instruction: systemInstruction,
+            response_format: {
+              type: "text",
+              mime_type: "application/json",
+              schema: SALES_EXTRACTION_SCHEMA,
+            },
+            store: false,
           };
           if (candidate.thinkingLevel) {
-            config.thinkingConfig = { thinkingLevel: candidate.thinkingLevel };
+            interactionParams.generation_config = { thinking_level: candidate.thinkingLevel };
           }
-          const response = await callWithTimeout(
-            () =>
-              ai.models.generateContent({
-                model: candidate.model,
-                contents: { parts: contentParts },
-                config,
-              }),
+          const interaction = await callWithTimeout(
+            () => ai.interactions.create(interactionParams as any),
             candidate.timeoutMs,
           );
-          rawJsonText = (response.text || "").trim();
+          rawJsonText = (interaction.output_text || "").trim();
           usedModel = candidate.model;
           lastError = null;
           break;
@@ -835,8 +840,8 @@ Analiza el documento adjunto y extrae la estructura completa de la venta POS en 
           const parsed = parseGeminiError(err);
           if (parsed.status === 403) throw err;
           if (isTimeout || parsed.status === 429 || parsed.status === 502) break;
-          if (parsed.retryable && attempt < 2) {
-            await new Promise((r) => setTimeout(r, 900));
+          if (parsed.retryable && attempt < candidate.retries) {
+            await new Promise((r) => setTimeout(r, 600));
             continue;
           }
           break;
@@ -1048,6 +1053,29 @@ const handleApkBuild = async (req: express.Request, res: express.Response) => {
 app.post("/api/export/compile-apk", handleApkBuild);
 app.post("/api/build-apk", handleApkBuild);
 app.post("/api/compile-apk", handleApkBuild);
+
+// Guarantee JSON responses for any unmatched /api/* route or Express body/middleware error
+app.all("/api/*", (_req, res) => {
+  res.setHeader("Access-Control-Allow-Origin", "*");
+  res.status(404).json({
+    success: false,
+    error: "Ruta de API no encontrada en el servidor ContaResto.",
+  });
+});
+
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (!err) return next();
+  if (req.path.startsWith("/api/")) {
+    const status = Number(err?.status || err?.statusCode) || (err?.type === "entity.too.large" ? 413 : 400);
+    const msg =
+      err?.type === "entity.too.large"
+        ? "El archivo o consulta supera el tamaño máximo permitido (25 MB)."
+        : err?.message || "Error interno procesando la solicitud API.";
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    return res.status(status).json({ success: false, error: msg });
+  }
+  return next(err);
+});
 
 // Guard against unexpected process crashes during dev/pre-warming
 process.on("unhandledRejection", (reason) => {
