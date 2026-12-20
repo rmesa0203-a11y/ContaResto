@@ -7515,14 +7515,33 @@ const reconcileShift=(shift,ctx)=>{
   });
 
   const filterTicketItems=(sale)=>{
-    const items=Array.isArray(sale?.itemsList)?sale.itemsList:[];
-    const validItems=[];
-    let omittedCount=0;
-    items.forEach(it=>{
-      if(invIndex.isInActiveInventory(it))validItems.push(it);
-      else omittedCount++;
-    });
-    return {validItems,omittedCount,totalItems:items.length};
+    const rawList=Array.isArray(sale?.itemsList)&&sale.itemsList.length>0
+      ?sale.itemsList
+      :(Array.isArray(sale?.items)&&sale.items.length>0?sale.items:[]);
+    let normalized=[];
+    if(rawList.length>0){
+      normalized=rawList.filter(Boolean).map(it=>{
+        const qty=_num(it.quantity??it.qty??1)||1;
+        const unitPrice=_num(it.unitPrice??it.price??it.sellingPrice??it.unit_price??0);
+        const subRaw=it.subtotal??it.total??it.lineTotal;
+        const subtotal=subRaw!==undefined&&subRaw!==null&&subRaw!==""?_num(subRaw):_round2(unitPrice*qty);
+        const name=String(it.name||it.productName||it.product_name||it.title||"Artículo").trim()||"Artículo";
+        return {...it,quantity:qty,name,unitPrice,price:unitPrice,subtotal};
+      });
+    }else{
+      const summaryStr=String(sale?.itemsSummary||sale?.items_summary||"").trim();
+      if(summaryStr&&!/^comanda cancelada$/i.test(summaryStr)){
+        const parts=summaryStr.split(/\s*\+\s*/).map(s=>s.trim()).filter(Boolean);
+        normalized=parts.map(seg=>{
+          const m=seg.match(/^(\d+(?:[.,]\d+)?)\s*[xX×]\s*(.+)$/);
+          const qty=m?(_num(String(m[1]).replace(",","."))||1):1;
+          const name=(m?m[2]:seg).trim()||"Artículo";
+          return {name,quantity:qty,unitPrice:0,price:0,subtotal:0,_fromSummary:true};
+        });
+      }
+    }
+    const totalUnits=_round2(normalized.reduce((acc,it)=>acc+_num(it.quantity||0),0));
+    return {validItems:normalized,allItems:normalized,omittedCount:0,totalItems:normalized.length,totalUnits};
   };
 
   return {
@@ -8315,10 +8334,12 @@ return function ShiftReviewView({
                     const isOpenRow=expandedTicketId===sale.id;
                     const saleAmt=_num(sale.totalAmount??sale.total??0);
                     const saleCogs=(typeof window!=="undefined"&&typeof window.__BISTRO_RESOLVE_SALE_COGS__==="function")
-                      ?_num(window.__BISTRO_RESOLVE_SALE_COGS__(sale,resolvedInventory,recProp,resolvedPresentations))
+                      ?_num(window.__BISTRO_RESOLVE_SALE_COGS__(sale,recProp,resolvedInventory,resolvedPresentations))
                       :_num(sale.totalCostCUP??sale.cost??0);
                     const saleProfit=_round2(saleAmt-saleCogs);
                     const itemCheck=selectedRecon.filterTicketItems(sale);
+                    const ticketLabel=sale.saleNumber||sale.ticketNumber||sale.folio||"Venta";
+                    const unitsSuffix=itemCheck.totalUnits>0&&itemCheck.totalUnits!==itemCheck.validItems.length?` (${itemCheck.totalUnits} uds)`:"";
                     return el("div",{key:sale.id,className:"bg-white dark:bg-slate-900"},
                       el("button",{
                         type:"button",
@@ -8328,10 +8349,10 @@ return function ShiftReviewView({
                       },
                         el("div",{className:"min-w-0"},
                           el("div",{className:"flex items-center gap-2"},
-                            el("span",{className:"text-xs font-bold text-slate-900 dark:text-white"},sale.ticketNumber||sale.folio||"Venta"),
+                            el("span",{className:"text-xs font-bold text-slate-900 dark:text-white"},ticketLabel),
                             el("span",{className:"px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-semibold text-slate-600 dark:text-slate-300"},sale.paymentMethod||"Efectivo")
                           ),
-                          el("div",{className:"text-[11px] text-slate-400"},`${sale.time||_fmtTime(sale.timestamp)} · ${itemCheck.validItems.length} prod. en inventario`)
+                          el("div",{className:"text-[11px] text-slate-400"},`${sale.time||_fmtTime(sale.timestamp)} · ${itemCheck.validItems.length} art.${unitsSuffix}`)
                         ),
                         el("div",{className:"flex items-center gap-3 shrink-0"},
                           el("div",{className:"text-right"},
@@ -8343,17 +8364,17 @@ return function ShiftReviewView({
                       ),
                       isOpenRow&&el("div",{className:"px-3.5 pb-3 pt-1 bg-slate-50/70 dark:bg-slate-800/30 border-t border-slate-100 dark:border-slate-800 space-y-1.5"},
                         itemCheck.validItems.length>0
-                          ?itemCheck.validItems.map((it,idx)=>el("div",{key:idx,className:"flex items-center justify-between text-xs py-1 border-b border-slate-200/50 dark:border-slate-700/50"},
-                            el("div",{className:"flex items-center gap-2 min-w-0"},
-                              el("span",{className:"font-bold text-emerald-600 dark:text-emerald-400"},`${it.quantity}x`),
-                              el("span",{className:"text-slate-800 dark:text-slate-200 truncate"},it.name)
-                            ),
-                            el("span",{className:"font-semibold text-slate-700 dark:text-slate-300 shrink-0"},kt(_num(it.subtotal??(_num(it.price)*_num(it.quantity))),b))
-                          ))
-                          :el("div",{className:"text-xs text-slate-400 py-1"},"Sin artículos activos en inventario en este ticket."),
-                        itemCheck.omittedCount>0&&el("div",{className:"text-[11px] text-amber-600 dark:text-amber-400 pt-1"},
-                          `${itemCheck.omittedCount} artículo(s) histórico(s) ya no existen en el inventario activo (omitidos del desglose).`
-                        )
+                          ?itemCheck.validItems.map((it,idx)=>{
+                              const lineAmt=_num(it.subtotal??it.total??(_num(it.unitPrice??it.price)*_num(it.quantity||1)));
+                              return el("div",{key:idx,className:"flex items-start justify-between gap-2 text-xs py-1 border-b border-slate-200/50 dark:border-slate-700/50"},
+                                el("div",{className:"flex items-start gap-2 min-w-0"},
+                                  el("span",{className:"font-bold text-emerald-600 dark:text-emerald-400 shrink-0"},`${it.quantity}x`),
+                                  el("span",{className:"text-slate-800 dark:text-slate-200 break-words leading-snug"},it.name)
+                                ),
+                                el("span",{className:"font-semibold text-slate-700 dark:text-slate-300 shrink-0"},it._fromSummary&&lineAmt<=0?"—":kt(lineAmt,b))
+                              );
+                            })
+                          :el("div",{className:"text-xs text-slate-400 py-1"},"Sin desglose de artículos registrado en este ticket.")
                       )
                     );
                   })
@@ -8363,7 +8384,7 @@ return function ShiftReviewView({
                 el("div",{className:"px-3 py-2 bg-rose-50/60 dark:bg-rose-950/30 text-xs font-bold text-rose-700 dark:text-rose-300"},"Tickets Anulados (Excluidos)"),
                 el("div",{className:"divide-y divide-slate-100 dark:divide-slate-800"},
                   selectedRecon.cancelledSales.map(cs=>el("div",{key:cs.id,className:"px-3 py-2 flex items-center justify-between text-xs text-slate-500"},
-                    el("span",{className:"line-through"},`${cs.ticketNumber||"Venta"} · ${cs.paymentMethod||"Efectivo"}`),
+                    el("span",{className:"line-through"},`${cs.saleNumber||cs.ticketNumber||cs.folio||"Venta"} · ${cs.paymentMethod||"Efectivo"}`),
                     el("span",{className:"line-through font-semibold"},kt(_num(cs.totalAmount??cs.total??0),b))
                   ))
                 )
